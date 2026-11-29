@@ -1377,7 +1377,7 @@
       alert('Please select at least one student for batch promotion.');
       return;
     }
-    const ids = Array.from(checked).map(cb => cb.value);
+    const ids = Array.from(new Set(Array.from(checked).map(cb => cb.value)));
     htmx.ajax('POST', '{% url "batch_promote_modal" %}', {
       target: '#batchPromoteModalContainer',
       swap: 'innerHTML',

@@ -19,7 +19,7 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
 from django.http import JsonResponse, HttpResponse, FileResponse
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
-from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
 from django.contrib import messages
 import threading
 from django.db import transaction, IntegrityError
@@ -97,6 +97,11 @@ from .cache_utils import (
     TTL_STUDENTS,
     TTL_SEARCH,
     TTL_PUBLIC,
+)
+from .captcha_utils import (
+    VALID_CAPTCHA_SCOPES,
+    generate_captcha_challenge,
+    verify_captcha_submission,
 )
 
 SYSTEM_ADMIN_ROLES = {'CLASS_OWNER', 'DEVELOPER', 'SUPER_ADMIN'}
@@ -822,9 +827,22 @@ def public_contact_us_view(request):
     }
     return render(request, 'contact_us.html', context)
 
+def _render_login_page(request, license_status, next_url, active_tab='owner', **extra):
+    context = {
+        'license': license_status,
+        'next_url': next_url,
+        'active_tab': active_tab,
+        'owner_captcha': generate_captcha_challenge('login_owner'),
+        'dev_otp_captcha': generate_captcha_challenge('dev_otp'),
+    }
+    context.update(extra)
+    return render(request, 'login.html', context)
+
+
 def login_view(request):
     """
     User & Developer Authentication matching React LoginPage.tsx.
+    Protected by server-side cryptographic CAPTCHA + honeypot anti-bot checks.
     """
     license_status = get_license_status()
     requested_tab = request.GET.get('tab', 'owner')
@@ -856,49 +874,79 @@ def login_view(request):
         if login_type == 'owner':
             username = request.POST.get('username', '').strip().lower()
             password = request.POST.get('password', '')
+            captcha_token = request.POST.get('captcha_token', '')
+            captcha_answer = request.POST.get('captcha_answer', '')
+            honeypot_val = request.POST.get('website_hp', '')
+
+            captcha_ok, captcha_err = verify_captcha_submission(
+                captcha_token,
+                captcha_answer,
+                expected_scope='login_owner',
+                honeypot_value=honeypot_val,
+            )
+            if not captcha_ok:
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='owner',
+                    error_msg=captcha_err,
+                    entered_username=username,
+                    captcha_error=True,
+                )
 
             if not username or not password:
-                return render(request, 'login.html', {
-                    'error_msg': 'Please enter both username and password.',
-                    'license': license_status,
-                    'entered_username': username,
-                    'next_url': next_url,
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='owner',
+                    error_msg='Please enter both username and password.',
+                    entered_username=username,
+                )
 
             user = User.objects.filter(username=username).first()
             if not user or not verify_password(password, user.password, user.salt):
-                return render(request, 'login.html', {
-                    'error_msg': 'Invalid username or password.',
-                    'license': license_status,
-                    'entered_username': username,
-                    'next_url': next_url,
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='owner',
+                    error_msg='Invalid username or password.',
+                    entered_username=username,
+                )
 
             if not user.is_active:
-                return render(request, 'login.html', {
-                    'error_msg': 'Your user account has been disabled. Please contact the developer.',
-                    'license': license_status,
-                    'entered_username': username,
-                    'next_url': next_url,
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='owner',
+                    error_msg='Your user account has been disabled. Please contact the developer.',
+                    entered_username=username,
+                )
 
             # Developer is prohibited from password login
             if user.is_developer:
-                return render(request, 'login.html', {
-                    'error_msg': 'Developer password login is disabled. Please switch to the "Developer (OTP)" tab to authenticate with your verified email.',
-                    'license': license_status,
-                    'entered_username': username,
-                    'next_url': next_url,
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='owner',
+                    error_msg='Developer password login is disabled. Please switch to the "Developer (OTP)" tab to authenticate with your verified email.',
+                    entered_username=username,
+                )
 
             # Check license block for class owner
             if not license_status['isActive'] or license_status['isExpired']:
-                return render(request, 'login.html', {
-                    'error_msg': 'Software subscription plan is expired or inactive. Call support team to renew your subscription.',
-                    'license': license_status,
-                    'entered_username': username,
-                    'next_url': next_url,
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='owner',
+                    error_msg='Software subscription plan is expired or inactive. Call support team to renew your subscription.',
+                    entered_username=username,
+                )
 
             # Log user in (cycle session key to prevent session fixation)
             request.session.cycle_key()
@@ -919,34 +967,37 @@ def login_view(request):
             otp_code = request.POST.get('otp_code', '').strip()
 
             if not email or not otp_code:
-                return render(request, 'login.html', {
-                    'error_msg': 'Please enter your developer email and the 6-digit verification code.',
-                    'license': license_status,
-                    'entered_email': email,
-                    'next_url': next_url,
-                    'active_tab': 'developer',
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='developer',
+                    error_msg='Please enter your developer email and the 6-digit verification code.',
+                    entered_email=email,
+                )
 
             success, msg = verify_developer_otp(email, otp_code)
             if not success:
-                return render(request, 'login.html', {
-                    'error_msg': msg,
-                    'license': license_status,
-                    'entered_email': email,
-                    'next_url': next_url,
-                    'active_tab': 'developer',
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='developer',
+                    error_msg=msg,
+                    entered_email=email,
+                )
 
             # Developer verified, fetch active developer user or create cleanly with random unusable password
             dev_user = User.objects.filter(role='DEVELOPER').first()
             if dev_user and not dev_user.is_active:
-                return render(request, 'login.html', {
-                    'error_msg': 'Developer account is inactive.',
-                    'license': license_status,
-                    'entered_email': email,
-                    'next_url': next_url,
-                    'active_tab': 'developer',
-                })
+                return _render_login_page(
+                    request,
+                    license_status,
+                    next_url,
+                    active_tab='developer',
+                    error_msg='Developer account is inactive.',
+                    entered_email=email,
+                )
             if not dev_user:
                 dev_hash, dev_salt = hash_password(secrets.token_urlsafe(32))
                 dev_user, _ = User.objects.get_or_create(
@@ -979,11 +1030,12 @@ def login_view(request):
                 return redirect(explicit_next)
             return redirect('developer_portal')
 
-    return render(request, 'login.html', {
-        'license': license_status,
-        'next_url': next_url,
-        'active_tab': requested_tab,
-    })
+    return _render_login_page(
+        request,
+        license_status,
+        next_url,
+        active_tab=requested_tab,
+    )
 
 
 @require_POST
@@ -996,32 +1048,81 @@ def logout_view(request):
     return redirect('login')
 
 
+@require_GET
+@ensure_csrf_cookie
+def api_captcha_challenge_view(request):
+    """
+    Stateless CAPTCHA challenge generator for open forms (public inquiries,
+    owner login, developer OTP). Rate-limited per IP and sets no-store headers.
+    """
+    if not _client_ip_rate_limit(request, 'captcha_gen', limit=60, window_seconds=60):
+        return JsonResponse({
+            'success': False,
+            'error': 'Too many security check refreshes. Please wait a moment and try again.',
+        }, status=429)
+
+    scope = (request.GET.get('scope') or 'public_inquiry').strip()
+    if scope not in VALID_CAPTCHA_SCOPES:
+        return JsonResponse({'success': False, 'error': 'Invalid CAPTCHA scope.'}, status=400)
+
+    challenge = generate_captcha_challenge(scope)
+    resp = JsonResponse({'success': True, 'captcha': challenge})
+    resp['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    resp['Pragma'] = 'no-cache'
+    return resp
+
+
 @require_POST
 def api_developer_send_otp_view(request):
     """
     Dispatches single-use OTP code to authorized developer email.
-    Includes per-IP burst throttling to prevent SMTP flooding.
+    Protected by visual CAPTCHA + honeypot and per-IP burst throttling to prevent SMTP flooding.
     """
     try:
         body = json.loads(request.body.decode('utf-8'))
-        email = body.get('email', '').strip()
+        if not isinstance(body, dict):
+            body = {}
     except Exception:
-        email = request.POST.get('email', '').strip()
+        body = request.POST
+
+    email = str(body.get('email', '') or '').strip()
+    captcha_token = str(body.get('captcha_token', '') or '').strip()
+    captcha_answer = str(body.get('captcha_answer', '') or '').strip()
+    honeypot_val = str(body.get('website_hp', '') or '').strip()
 
     if not email:
-        return JsonResponse({'success': False, 'error': 'Developer email is required.'})
+        return JsonResponse({'success': False, 'error': 'Developer email is required.'}, status=400)
+
+    captcha_ok, captcha_err = verify_captcha_submission(
+        captcha_token,
+        captcha_answer,
+        expected_scope='dev_otp',
+        honeypot_value=honeypot_val,
+    )
+    if not captcha_ok:
+        return JsonResponse({
+            'success': False,
+            'error': captcha_err,
+            'captcha_error': True,
+            'captcha': generate_captcha_challenge('dev_otp'),
+        }, status=400)
 
     client_ip = (request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR') or 'unknown').split(',')[0].strip()
     rate_key = f"dev_otp_send_rl_{hashlib.sha256(client_ip.encode('utf-8')).hexdigest()[:16]}"
     send_count = safe_cache_get(rate_key, 0) or 0
     if int(send_count) >= 15:
-        return JsonResponse({'success': False, 'error': 'Too many OTP requests. Please wait a minute and try again.'}, status=429)
+        return JsonResponse({
+            'success': False,
+            'error': 'Too many OTP requests. Please wait a minute and try again.',
+            'captcha': generate_captcha_challenge('dev_otp'),
+        }, status=429)
     safe_cache_set(rate_key, int(send_count) + 1, 60)
 
     success, code, msg = generate_and_send_developer_otp(email)
+    fresh_captcha = generate_captcha_challenge('dev_otp')
     if success:
-        return JsonResponse({'success': True, 'message': msg})
-    return JsonResponse({'success': False, 'error': msg})
+        return JsonResponse({'success': True, 'message': msg, 'captcha': fresh_captcha})
+    return JsonResponse({'success': False, 'error': msg, 'captcha': fresh_captcha})
 
 
 @require_POST
@@ -4070,11 +4171,12 @@ def batch_promote_modal_view(request):
     if not has_permission(current_user, 'can_promote_students'):
         return HttpResponse('<div class="p-6 text-rose-600 font-bold text-center">Access Denied: You do not have permission to batch promote students.</div>', status=403)
 
-    student_ids = request.POST.getlist('student_ids') or request.GET.getlist('student_ids')
-    if not student_ids:
+    raw_student_ids = request.POST.getlist('student_ids') or request.GET.getlist('student_ids')
+    if not raw_student_ids:
         raw_ids = request.POST.get('student_ids', '') or request.GET.get('student_ids', '')
         if raw_ids:
-            student_ids = [s.strip() for s in raw_ids.split(',') if s.strip()]
+            raw_student_ids = [s.strip() for s in raw_ids.split(',') if s.strip()]
+    student_ids = list(dict.fromkeys(str(s).strip() for s in raw_student_ids if str(s).strip()))
 
     selected_students = []
     total_dues_across_selected = MONEY_ZERO
@@ -4089,6 +4191,7 @@ def batch_promote_modal_view(request):
         paid = sum((p.total_amount for p in adm.payments.filter(is_reversed=False)), MONEY_ZERO) if adm else MONEY_ZERO
         pending = max(MONEY_ZERO, total_f - paid)
         total_dues_across_selected += pending
+        enrolled_session_set = {str(sid) for sid in st.admissions.values_list('session_id', flat=True)}
 
         selected_students.append({
             'id': st.id,
@@ -4097,10 +4200,21 @@ def batch_promote_modal_view(request):
             'standard': adm.standard if adm else '—',
             'branch_name': adm.branch.name if adm and adm.branch else '',
             'pending_fees': pending,
+            'enrolled_session_set': enrolled_session_set,
+            'enrolled_session_ids': ','.join(sorted(enrolled_session_set)),
         })
 
     sessions = list(AcademicSession.objects.filter(isActive=True).order_by('-start_date'))
-    target_session = next((s for s in sessions if not s.is_current), sessions[0] if sessions else None)
+    non_current_sessions = [s for s in sessions if not s.is_current]
+    ordered_candidates = non_current_sessions + [s for s in sessions if s.is_current]
+    target_session = next(
+        (s for s in ordered_candidates if any(str(s.id) not in st_info['enrolled_session_set'] for st_info in selected_students)),
+        ordered_candidates[0] if ordered_candidates else None,
+    )
+    all_sessions_fully_enrolled = bool(selected_students) and bool(sessions) and all(
+        all(str(s.id) in st_info['enrolled_session_set'] for st_info in selected_students)
+        for s in sessions
+    )
     branches = Branch.objects.filter(is_active=True).order_by('name')
     if current_user and current_user.is_branch_manager and has_permission(current_user, 'restricted_to_assigned_branch'):
         branches = branches.filter(id=current_user.branch_id) if current_user.branch_id else Branch.objects.none()
@@ -4112,6 +4226,7 @@ def batch_promote_modal_view(request):
         'total_dues_across_selected': total_dues_across_selected,
         'sessions': sessions,
         'target_session': target_session,
+        'all_sessions_fully_enrolled': all_sessions_fully_enrolled,
         'branches': branches,
         'courses': courses,
         'default_fees': default_fees,
@@ -4137,7 +4252,8 @@ def batch_promote_view(request):
     if request.method != 'POST':
         return redirect('students_list')
 
-    student_ids = request.POST.getlist('student_ids')
+    raw_student_ids = request.POST.getlist('student_ids')
+    student_ids = list(dict.fromkeys(str(s).strip() for s in raw_student_ids if str(s).strip()))
     target_session_id = request.POST.get('target_session_id')
     target_branch_id = request.POST.get('target_branch_id')
     target_standard = request.POST.get('target_standard', '').strip()
@@ -4242,6 +4358,9 @@ def batch_promote_view(request):
             continue
 
         promoted_count += 1
+
+    if promoted_count > 0:
+        invalidate_financial_cache()
 
     result_summary = {
         'promoted_count': promoted_count,
@@ -4686,6 +4805,16 @@ def fee_collect_view(request):
             # Parse payment date
             try:
                 parsed_payment_date = parse_form_date(payment_date_str, default=timezone.now())
+                # Combine user-selected date with current time so receipts
+                # don't all show midnight (12:00 AM).
+                if parsed_payment_date and payment_date_str:
+                    now_local = timezone.localtime(timezone.now())
+                    parsed_payment_date = parsed_payment_date.replace(
+                        hour=now_local.hour,
+                        minute=now_local.minute,
+                        second=now_local.second,
+                        microsecond=now_local.microsecond,
+                    )
             except ValueError as exc:
                 messages.error(request, str(exc))
                 return redirect(f"{request.path}?tab=collect&student_id={student.id}")
@@ -5385,7 +5514,16 @@ def collect_fee_modal_view(request, student_id):
         parsed_payment_date = timezone.now()
         if not form_error and payment_date_str:
             try:
-                parsed_payment_date = parse_form_date(payment_date_str)
+                date_only = parse_form_date(payment_date_str)
+                # Combine user-selected date with current time so receipts
+                # don't all show midnight (12:00 AM).
+                now_local = timezone.localtime(timezone.now())
+                parsed_payment_date = date_only.replace(
+                    hour=now_local.hour,
+                    minute=now_local.minute,
+                    second=now_local.second,
+                    microsecond=now_local.microsecond,
+                )
             except ValueError as exc:
                 form_error = str(exc)
 
@@ -9794,6 +9932,46 @@ def branch_logo_asset_view(request, branch_id):
     return institute_logo_asset_view(request)
 
 
+def _get_whatsapp_bridge_connection(settings_map=None):
+    """
+    Returns (base_urls, headers) for querying the local/configured WhatsApp bridge.
+    Prefers 127.0.0.1 over localhost so dual-stack/Windows systems never stall
+    on IPv6 [::1] connection refusals against an IPv4-bound bridge.
+    """
+    from urllib.parse import urlparse
+
+    if settings_map is None:
+        settings_map = get_cached_settings_dict()
+
+    configured_ep = (settings_map.get('whatsapp_endpoint') or '').strip()
+    bridge_token = (os.getenv('WHATSAPP_BRIDGE_TOKEN') or settings_map.get('whatsapp_bridge_token') or '').strip()
+    headers = {'Accept': 'application/json'}
+    if bridge_token:
+        headers['X-Bridge-Token'] = bridge_token
+
+    bases = []
+
+    def _add_base(url_str):
+        if url_str and url_str not in bases:
+            bases.append(url_str)
+
+    if configured_ep:
+        try:
+            parsed = urlparse(configured_ep)
+            if parsed.scheme in ('http', 'https') and parsed.netloc:
+                if (parsed.hostname or '').lower() == 'localhost':
+                    port_part = f":{parsed.port}" if parsed.port else ""
+                    _add_base(f"{parsed.scheme}://127.0.0.1{port_part}")
+                _add_base(f"{parsed.scheme}://{parsed.netloc}")
+        except Exception:
+            pass
+
+    for fallback in ('http://127.0.0.1:3000', 'http://localhost:3000'):
+        _add_base(fallback)
+
+    return bases, headers
+
+
 def api_whatsapp_status_view(request):
     """
     GET /api/settings/whatsapp-status/
@@ -9807,27 +9985,8 @@ def api_whatsapp_status_view(request):
 
     import urllib.request
     import json
-    from urllib.parse import urlparse
 
-    settings_map = get_cached_settings_dict()
-    configured_ep = (settings_map.get('whatsapp_endpoint') or '').strip()
-    bridge_token = (os.getenv('WHATSAPP_BRIDGE_TOKEN') or settings_map.get('whatsapp_bridge_token') or '').strip()
-    bridge_headers = {'Accept': 'application/json'}
-    if bridge_token:
-        bridge_headers['X-Bridge-Token'] = bridge_token
-
-    endpoints = []
-    if configured_ep:
-        try:
-            parsed = urlparse(configured_ep)
-            if parsed.scheme in ('http', 'https') and parsed.netloc:
-                endpoints.append(f"{parsed.scheme}://{parsed.netloc}")
-        except Exception:
-            pass
-
-    for ep in ['http://127.0.0.1:3000', 'http://localhost:3000']:
-        if ep not in endpoints:
-            endpoints.append(ep)
+    endpoints, bridge_headers = _get_whatsapp_bridge_connection()
 
     for base in endpoints:
         try:
@@ -9876,6 +10035,7 @@ def api_whatsapp_qr_view(request):
         return JsonResponse({'success': False, 'error': 'Access Denied'}, status=403)
 
     import urllib.request
+    import urllib.error
     import json
     import base64
     from django.http import HttpResponse
@@ -9883,15 +10043,12 @@ def api_whatsapp_qr_view(request):
     is_img = request.GET.get('format', '').lower() == 'img'
     is_json = request.GET.get('json', '').lower() in ('true', '1')
     target = '/qr?json=true' if (is_json or is_img) else '/qr'
-    settings_map = get_cached_settings_dict()
-    bridge_token = (os.getenv('WHATSAPP_BRIDGE_TOKEN') or settings_map.get('whatsapp_bridge_token') or '').strip()
+    endpoints, base_headers = _get_whatsapp_bridge_connection()
 
-    endpoints = ['http://127.0.0.1:3000', 'http://localhost:3000']
     for base in endpoints:
         try:
-            qr_headers = {'Accept': 'application/json' if (is_json or is_img) else 'text/html,application/xhtml+xml,application/xml'}
-            if bridge_token:
-                qr_headers['X-Bridge-Token'] = bridge_token
+            qr_headers = dict(base_headers)
+            qr_headers['Accept'] = 'application/json' if (is_json or is_img) else 'text/html,application/xhtml+xml,application/xml'
             req = urllib.request.Request(
                 f"{base}{target}",
                 headers=qr_headers
@@ -9922,6 +10079,8 @@ def api_whatsapp_qr_view(request):
                 body = http_err.read()
                 if is_json:
                     return JsonResponse(json.loads(body.decode('utf-8')), status=http_err.code)
+                if is_img:
+                    return HttpResponse(b'', status=204)
                 return HttpResponse(body, content_type='text/html; charset=utf-8', status=http_err.code)
             except Exception:
                 pass
@@ -9945,7 +10104,7 @@ def api_whatsapp_qr_view(request):
 def api_whatsapp_action_view(request):
     """
     POST /api/settings/whatsapp-action/
-    Proxies administrative actions (unlink/logout, restart) to local WhatsApp bridge (Port 3000).
+    Proxies administrative actions (unlink/logout/reset, restart) to local WhatsApp bridge (Port 3000).
     """
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed'}, status=405)
@@ -9959,15 +10118,20 @@ def api_whatsapp_action_view(request):
     import urllib.request
     import json
 
-    action = (request.POST.get('action') or request.GET.get('action') or 'logout').strip().lower()
-    target_path = '/logout' if action in ('unlink', 'logout') else '/restart'
-    settings_map = get_cached_settings_dict()
-    bridge_token = (os.getenv('WHATSAPP_BRIDGE_TOKEN') or settings_map.get('whatsapp_bridge_token') or '').strip()
-    act_headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
-    if bridge_token:
-        act_headers['X-Bridge-Token'] = bridge_token
+    action = (request.POST.get('action') or request.GET.get('action') or '').strip().lower()
+    if not action and (request.content_type or '').startswith('application/json'):
+        try:
+            body_json = json.loads(request.body.decode('utf-8'))
+            action = str((body_json or {}).get('action') or '').strip().lower()
+        except Exception:
+            action = ''
+    action = action or 'logout'
 
-    endpoints = ['http://127.0.0.1:3000', 'http://localhost:3000']
+    target_path = '/logout' if action in ('unlink', 'logout', 'reset') else '/restart'
+    endpoints, base_headers = _get_whatsapp_bridge_connection()
+    act_headers = dict(base_headers)
+    act_headers['Content-Type'] = 'application/json'
+
     for base in endpoints:
         try:
             req = urllib.request.Request(
@@ -9979,7 +10143,7 @@ def api_whatsapp_action_view(request):
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 return JsonResponse(data)
-        except Exception as ex:
+        except Exception:
             continue
 
     return JsonResponse({
@@ -10300,12 +10464,12 @@ def support_view(request):
 # Website Inquiries & Lead Management Views
 # =====================================================================
 
-@csrf_exempt
 @require_POST
 def api_public_inquiry_view(request):
     """
     Public Admission / Counseling Lead Submission API.
-    Rate-limited per IP and length-validated to prevent spam flooding and DB errors.
+    Rate-limited per IP, protected by cryptographic CAPTCHA + honeypot,
+    and length-validated to prevent spam flooding and DB errors.
     """
     if not _client_ip_rate_limit(request, 'public_inquiry', limit=15, window_seconds=600):
         return JsonResponse({
@@ -10314,10 +10478,30 @@ def api_public_inquiry_view(request):
         }, status=429)
 
     try:
-        if request.content_type == 'application/json':
+        if (request.content_type or '').startswith('application/json'):
             payload = json.loads(request.body.decode('utf-8'))
+            if not isinstance(payload, dict):
+                payload = {}
         else:
             payload = request.POST.dict()
+
+        captcha_token = str(payload.get('captcha_token') or '').strip()
+        captcha_answer = str(payload.get('captcha_answer') or '').strip()
+        honeypot_val = str(payload.get('website_hp') or '').strip()
+
+        captcha_ok, captcha_err = verify_captcha_submission(
+            captcha_token,
+            captcha_answer,
+            expected_scope='public_inquiry',
+            honeypot_value=honeypot_val,
+        )
+        if not captcha_ok:
+            return JsonResponse({
+                'success': False,
+                'error': captcha_err,
+                'captcha_error': True,
+                'captcha': generate_captcha_challenge('public_inquiry'),
+            }, status=400)
 
         student_name = (payload.get('student_name') or payload.get('name') or '').strip()[:120]
         phone = (payload.get('phone') or payload.get('mobile') or '').strip()[:25]
@@ -10328,7 +10512,11 @@ def api_public_inquiry_view(request):
         email = (payload.get('email') or '').strip()[:150]
 
         if not student_name or not phone:
-            return JsonResponse({'success': False, 'error': 'Student Name and Phone Number are required.'}, status=400)
+            return JsonResponse({
+                'success': False,
+                'error': 'Student Name and Phone Number are required.',
+                'captcha': generate_captcha_challenge('public_inquiry'),
+            }, status=400)
 
         # Generate unique inquiry number safely across concurrent workers: INQ-YYYY-XXXX
         current_year = timezone.localtime().year
@@ -10374,6 +10562,7 @@ def api_public_inquiry_view(request):
             'message': 'Inquiry successfully registered!',
             'inquiry_id': inquiry.id,
             'inquiry_number': inquiry.inquiry_number,
+            'captcha': generate_captcha_challenge('public_inquiry'),
         })
     except Exception as exc:
         return JsonResponse({'success': False, 'error': str(exc)}, status=500)

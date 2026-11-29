@@ -40,6 +40,7 @@ EXEMPT_PREFIXES = (
     '/institute-logo/',
     '/branch-logo/',
     '/api/developer/',
+    '/api/captcha/',
 )
 
 PUBLIC_PATHS = {

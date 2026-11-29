@@ -2016,6 +2016,7 @@
         </div>
 
         <form id="landingInquiryForm" class="modern-form" onsubmit="handleOnPageInquiry(event)">
+          {% csrf_token %}
           <div class="modern-form-row">
             <div class="modern-form-group">
               <label class="modern-form-label" for="page_student_name">Student Full Name *</label>
@@ -2054,6 +2055,8 @@
             <label class="modern-form-label" for="page_notes">Previous Marks / Specific Query (Optional)</label>
             <textarea id="page_notes" class="modern-textarea" rows="2" placeholder="e.g. Scored 92% in 10th Board, interested in PCB medical track"></textarea>
           </div>
+
+          {% include 'includes/captcha_widget.html' with widget_id='landingInquiryCaptcha' captcha_scope='public_inquiry' autoload='true' widget_compact=True captcha_required=True %}
 
           <button type="submit" class="btn-modern-amber" style="width:100%;justify-content:center;padding:1rem;margin-top:0.5rem;font-size:1rem;box-shadow:0 8px 24px rgba(245,158,11,0.45);">
             <span class="btn-icon-circle">🚀</span>
@@ -2247,9 +2250,10 @@
     }
   }
 
-  // Direct On-Page Inquiry Form Handler
+  // Direct On-Page Inquiry Form Handler (CAPTCHA-Gated + DB Capture + WhatsApp Dispatch)
   function handleOnPageInquiry(e) {
     e.preventDefault();
+    const formEl = document.getElementById('landingInquiryForm');
     const name = document.getElementById('page_student_name').value.trim();
     const phone = document.getElementById('page_phone').value.trim();
     const standard = document.getElementById('page_standard').value;
@@ -2266,7 +2270,29 @@
 
     const targetPhone = "917776824564";
     const waUrl = `https://wa.me/${targetPhone}?text=${encodeURIComponent(text)}`;
-    window.open(waUrl, '_blank');
+    const combinedMessage = (slot ? `[Preferred Timing: ${slot}] ` : '') + notes;
+
+    if (window.SutawaneCaptcha) {
+      window.SutawaneCaptcha.submitPublicInquiry({
+        formEl: formEl,
+        widgetId: 'landingInquiryCaptcha',
+        inquiryPayload: {
+          student_name: name,
+          phone: phone,
+          standard_course: standard,
+          preferred_branch: 'Vaijapur (Main Campus)',
+          message: combinedMessage
+        },
+        waUrl: waUrl,
+        onSuccess: function (data, meta) {
+          if (!meta.popupBlocked) {
+            try {
+              formEl.reset();
+            } catch (err) {}
+          }
+        }
+      });
+    }
   }
 
   // Post-Hero FAQ-Style Notice Board Accordion Toggle (Strict Single-Accordion: only one section expanded at a time)

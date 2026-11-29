@@ -14,8 +14,9 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Modern Light Portal Stylesheet with Cache Busting -->
-  <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}?v=2.2">
+  <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}?v=2.3">
   <script src="{% static 'js/lucide.min.js' %}"></script>
+  <script src="{% static 'js/captcha.js' %}?v=1.0" defer></script>
   <script src="{% static 'js/app.js' %}?v=1.9" defer></script>
   <style>
     .btn-loading {
@@ -413,6 +414,8 @@
                 </div>
               </div>
 
+              {% include 'includes/captcha_widget.html' with widget_id='ownerLoginCaptcha' captcha_scope='login_owner' initial_captcha=owner_captcha autoload='false' native_submit=True widget_compact=True captcha_required=True captcha_has_error=captcha_error %}
+
               <!-- Primary Submit Button -->
               <button type="submit" class="next-btn-submit">
                 <span>Sign In as Class Owner</span>
@@ -457,6 +460,8 @@
                   />
                 </div>
               </div>
+
+              {% include 'includes/captcha_widget.html' with widget_id='devOtpCaptcha' captcha_scope='dev_otp' initial_captcha=dev_otp_captcha autoload='false' native_submit=False widget_compact=True captcha_required=False %}
 
               <!-- Send Verification OTP Button -->
               <button
@@ -609,7 +614,7 @@
       });
     }
 
-    // Send Developer OTP via Backend API
+    // Send Developer OTP via Backend API (CAPTCHA-protected to block SMTP flooding)
     function sendDeveloperOtp() {
       const email = document.getElementById('dev-email-input').value.trim();
       const btn = document.getElementById('send-otp-btn');
@@ -618,6 +623,15 @@
       if (!email) {
         showDevFeedback('Please enter developer email address.', 'error');
         return;
+      }
+
+      let captchaPayload = { valid: true, captcha_token: '', captcha_answer: '', website_hp: '' };
+      if (window.SutawaneCaptcha) {
+        captchaPayload = window.SutawaneCaptcha.getPayload('devOtpCaptcha');
+        if (!captchaPayload.valid) {
+          showDevFeedback(captchaPayload.error || 'Please solve the security puzzle before requesting OTP.', 'error');
+          return;
+        }
       }
 
       btn.disabled = true;
@@ -629,10 +643,18 @@
           'Content-Type': 'application/json',
           'X-CSRFToken': document.querySelector('[name=csrfmiddlewaretoken]').value,
         },
-        body: JSON.stringify({ email: email }),
+        body: JSON.stringify({
+          email: email,
+          captcha_token: captchaPayload.captcha_token,
+          captcha_answer: captchaPayload.captcha_answer,
+          website_hp: captchaPayload.website_hp
+        }),
       })
       .then(res => res.json())
       .then(data => {
+        if (data.captcha && window.SutawaneCaptcha) {
+          window.SutawaneCaptcha.applyChallenge('devOtpCaptcha', data.captcha, true);
+        }
         if (data.success) {
           showDevFeedback(data.message || 'OTP sent successfully! Please check your email inbox.', 'success');
           textSpan.textContent = 'OTP Sent! (Resend in 30s)';
@@ -645,6 +667,9 @@
             textSpan.textContent = 'Resend Verification OTP';
           }, 30000);
         } else {
+          if (data.captcha_error && window.SutawaneCaptcha) {
+            window.SutawaneCaptcha.showError('devOtpCaptcha', data.error || 'Incorrect security answer.');
+          }
           showDevFeedback(data.error || 'Failed to send OTP.', 'error');
           btn.disabled = false;
           textSpan.textContent = 'Send Verification OTP to Email';

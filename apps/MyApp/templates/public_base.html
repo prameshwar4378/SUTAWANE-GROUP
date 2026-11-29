@@ -27,7 +27,8 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Modern Light SaaS & Education Stylesheet -->
-  <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}">
+  <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}?v=2.3">
+  <script src="{% static 'js/captcha.js' %}?v=1.0" defer></script>
   <script src="{% static 'js/app.js' %}?v=1.9" defer></script>
   <style>
     .page-progress-bar {
@@ -886,6 +887,7 @@
       </div>
 
       <form id="publicInquiryForm" class="modern-form" onsubmit="handleInquirySubmit(event)">
+        {% csrf_token %}
         <div class="modern-form-row">
           <div class="modern-form-group">
             <label class="modern-form-label" for="inq_student_name">Student Full Name *</label>
@@ -936,6 +938,8 @@
           <label class="modern-form-label" for="inq_message">Your Query or Previous Marks (Optional)</label>
           <textarea id="inq_message" class="modern-textarea" name="message" rows="2" placeholder="e.g. Inquiring for 11th Science PCB batch, scored 91% in 10th"></textarea>
         </div>
+
+        {% include 'includes/captcha_widget.html' with widget_id='modalInquiryCaptcha' captcha_scope='public_inquiry' autoload='false' widget_compact=True captcha_required=True %}
 
         <button type="submit" class="btn-modern-amber" style="width:100%;justify-content:center;padding:0.95rem;margin-top:0.5rem;">
           <span class="btn-icon-circle">🚀</span>
@@ -1078,6 +1082,9 @@
     function openInquiryModal(targetBatch) {
       if (inqModal) {
         inqModal.style.display = 'flex';
+        if (window.SutawaneCaptcha) {
+          window.SutawaneCaptcha.ensureLoaded('modalInquiryCaptcha');
+        }
         if (targetBatch) {
           const stdSelect = document.getElementById('inq_standard');
           if (stdSelect) {
@@ -1115,35 +1122,15 @@
       });
     }
 
-    // WhatsApp Direct Dispatch & Asynchronous Backend Lead Ingestion
+    // WhatsApp Direct Dispatch & CAPTCHA-Gated Lead Ingestion
     function handleInquirySubmit(e) {
       e.preventDefault();
+      const formEl = document.getElementById('publicInquiryForm');
       const name = document.getElementById('inq_student_name').value.trim();
       const phone = document.getElementById('inq_phone').value.trim();
       const standard = document.getElementById('inq_standard').value;
       const campus = document.getElementById('inq_campus').value;
       const msg = document.getElementById('inq_message').value.trim();
-
-      // Dispatch to Backend Lead Capture API asynchronously
-      try {
-        fetch('/api/public/inquiry/', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            student_name: name,
-            phone: phone,
-            standard_course: standard,
-            preferred_branch: campus,
-            message: msg
-          })
-        }).catch(function(err) {
-          console.warn('Inquiry background sync warning:', err);
-        });
-      } catch (err) {
-        console.warn(err);
-      }
 
       const text = `*New Admission Inquiry - Sutawane Classes*\n\n` +
                    `*Student Name:* ${name}\n` +
@@ -1155,11 +1142,29 @@
 
       const targetPhone = "919881465883";
       const waUrl = `https://wa.me/${targetPhone}?text=${encodeURIComponent(text)}`;
-      window.open(waUrl, '_blank');
-      closeInquiryModal();
-      try {
-        document.getElementById('publicInquiryForm').reset();
-      } catch (e) {}
+
+      if (window.SutawaneCaptcha) {
+        window.SutawaneCaptcha.submitPublicInquiry({
+          formEl: formEl,
+          widgetId: 'modalInquiryCaptcha',
+          inquiryPayload: {
+            student_name: name,
+            phone: phone,
+            standard_course: standard,
+            preferred_branch: campus,
+            message: msg
+          },
+          waUrl: waUrl,
+          onSuccess: function (data, meta) {
+            if (!meta.popupBlocked) {
+              closeInquiryModal();
+              try {
+                formEl.reset();
+              } catch (err) {}
+            }
+          }
+        });
+      }
     }
   </script>
 

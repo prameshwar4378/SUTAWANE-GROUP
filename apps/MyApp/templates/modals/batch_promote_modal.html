@@ -13,6 +13,25 @@
     {% if result_summary %}
     <!-- Batch Execution Summary View -->
     <div class="p-6 space-y-4">
+      {% if result_summary.promoted_count == 0 %}
+      <div class="p-4 bg-rose-500/10 border border-rose-500/30 text-rose-800 dark:text-rose-300 rounded-lg space-y-2">
+        <div class="flex items-center gap-2 font-bold text-sm">
+          <i data-lucide="alert-circle" class="w-5 h-5 text-rose-600"></i>
+          No Students Promoted (0 of {{ result_summary.total_requested }})
+        </div>
+        <p class="text-xs">
+          None of the selected students could be promoted to <strong>{{ result_summary.target_standard }}</strong> in session <strong>{{ result_summary.session_name }}</strong> because they are already enrolled in that session (or had conflicts). To promote them to the next academic year, select or create a newer Academic Session (e.g. next year) in <strong>Academic Sessions</strong>.
+        </p>
+      {% elif result_summary.skipped_count > 0 %}
+      <div class="p-4 bg-amber-500/10 border border-amber-500/30 text-amber-900 dark:text-amber-300 rounded-lg space-y-2">
+        <div class="flex items-center gap-2 font-bold text-sm">
+          <i data-lucide="alert-triangle" class="w-5 h-5 text-amber-600"></i>
+          Partial Batch Promotion Completed
+        </div>
+        <p class="text-xs">
+          Successfully promoted <strong>{{ result_summary.promoted_count }}</strong> out of <strong>{{ result_summary.total_requested }}</strong> students to <strong>{{ result_summary.target_standard }}</strong> (Session: {{ result_summary.session_name }}).
+        </p>
+      {% else %}
       <div class="p-4 bg-emerald-500/10 border border-emerald-500/30 text-emerald-800 dark:text-emerald-300 rounded-lg space-y-2">
         <div class="flex items-center gap-2 font-bold text-sm">
           <i data-lucide="check-circle-2" class="w-5 h-5 text-emerald-600"></i>
@@ -21,10 +40,11 @@
         <p class="text-xs">
           Successfully promoted <strong>{{ result_summary.promoted_count }}</strong> out of <strong>{{ result_summary.total_requested }}</strong> students to <strong>{{ result_summary.target_standard }}</strong> (Session: {{ result_summary.session_name }}).
         </p>
+      {% endif %}
         {% if result_summary.skipped_count > 0 %}
-        <div class="text-[11px] text-amber-700 dark:text-amber-400 mt-1 border-t border-amber-500/20 pt-1">
+        <div class="text-[11px] {% if result_summary.promoted_count == 0 %}text-rose-700 dark:text-rose-300 border-rose-500/20{% else %}text-amber-700 dark:text-amber-400 border-amber-500/20{% endif %} mt-1 border-t pt-2">
           Skipped {{ result_summary.skipped_count }} student(s):
-          <ul class="list-disc list-inside mt-0.5 space-y-0.5">
+          <ul class="list-disc list-inside mt-0.5 space-y-0.5 max-h-48 overflow-y-auto">
             {% for s in result_summary.skipped_list %}
             <li>{{ s.name }}: {{ s.reason }}</li>
             {% endfor %}
@@ -73,6 +93,8 @@
           </label>
           <select
             name="target_session_id"
+            id="batchTargetSessionSelect"
+            onchange="updateBatchEligibility()"
             class="w-full h-9 rounded-md border border-input bg-background px-3 text-xs focus:outline-none focus:ring-1 focus:ring-primary"
             required
           >
@@ -158,6 +180,15 @@
         </p>
       </div>
 
+      <!-- Live Session Eligibility Notice -->
+      <div id="batchEligibilityWarning" class="hidden p-3 rounded-lg text-xs border flex items-start gap-2">
+        <i data-lucide="alert-triangle" class="w-4 h-4 flex-shrink-0 mt-0.5"></i>
+        <div class="space-y-1">
+          <div id="batchEligibilityWarningTitle" class="font-semibold"></div>
+          <p id="batchEligibilityWarningText" class="text-[11px] opacity-90"></p>
+        </div>
+      </div>
+
       <!-- Selected Students Preview Table -->
       <div class="space-y-1.5">
         <div class="flex items-center justify-between text-xs text-muted-foreground font-semibold">
@@ -166,8 +197,11 @@
         </div>
         <div class="max-h-44 overflow-y-auto border border-border rounded-md divide-y divide-border bg-background">
           {% for s in selected_students %}
-          <div class="p-2.5 flex items-center justify-between text-xs hover:bg-muted/30 transition-colors">
-            <div>
+          <div
+            class="batch-student-row p-2.5 flex items-center justify-between text-xs hover:bg-muted/30 transition-colors"
+            data-enrolled-sessions="{{ s.enrolled_session_ids }}"
+          >
+            <div class="min-w-0 pr-2">
               <span class="font-semibold text-foreground">{{ s.full_name }}</span>
               <span class="text-muted-foreground font-mono ml-2">({{ s.roll_number }})</span>
               <span class="text-muted-foreground ml-2">| {{ s.standard }}</span>
@@ -175,7 +209,8 @@
               <span class="text-muted-foreground text-[11px] ml-1">({{ s.branch_name }})</span>
               {% endif %}
             </div>
-            <div>
+            <div class="flex items-center gap-2 flex-shrink-0">
+              <span class="batch-eligibility-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold"></span>
               {% if s.pending_fees > 0 %}
               <span class="text-rose-600 font-semibold text-xs">Due: ₹{{ s.pending_fees|floatformat:0 }}</span>
               {% else %}
@@ -202,11 +237,12 @@
         </button>
         <button
           type="submit"
+          id="batchPromoteSubmitBtn"
           {% if not selected_students %}disabled{% endif %}
           class="inline-flex items-center justify-center rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white h-9 px-4 gap-2 transition-colors cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <i data-lucide="sparkles" class="w-4 h-4"></i>
-          Promote {{ selected_students|length }} Students
+          <span id="batchPromoteSubmitLabel">Promote {{ selected_students|length }} Students</span>
         </button>
       </div>
     </form>
@@ -224,4 +260,69 @@
       feeInput.value = fee;
     }
   }
+
+  function updateBatchEligibility() {
+    const sessionSelect = document.getElementById('batchTargetSessionSelect');
+    if (!sessionSelect) return;
+    const selectedSessionId = sessionSelect.value;
+    const selectedSessionLabel = sessionSelect.options[sessionSelect.selectedIndex]
+      ? sessionSelect.options[sessionSelect.selectedIndex].text.trim()
+      : 'selected session';
+
+    const rows = document.querySelectorAll('.batch-student-row');
+    let eligibleCount = 0;
+    let alreadyEnrolledCount = 0;
+
+    rows.forEach((row) => {
+      const enrolledRaw = row.getAttribute('data-enrolled-sessions') || '';
+      const enrolledSet = enrolledRaw ? enrolledRaw.split(',').filter(Boolean) : [];
+      const isEnrolled = enrolledSet.includes(selectedSessionId);
+      const badge = row.querySelector('.batch-eligibility-badge');
+
+      if (isEnrolled) {
+        alreadyEnrolledCount++;
+        if (badge) {
+          badge.textContent = 'Already Enrolled';
+          badge.className = 'batch-eligibility-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-500/10 text-rose-600 border border-rose-500/20';
+        }
+      } else {
+        eligibleCount++;
+        if (badge) {
+          badge.textContent = 'Eligible';
+          badge.className = 'batch-eligibility-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/10 text-emerald-700 border border-emerald-500/20';
+        }
+      }
+    });
+
+    const warningBox = document.getElementById('batchEligibilityWarning');
+    const warningTitle = document.getElementById('batchEligibilityWarningTitle');
+    const warningText = document.getElementById('batchEligibilityWarningText');
+    const submitBtn = document.getElementById('batchPromoteSubmitBtn');
+    const submitLabel = document.getElementById('batchPromoteSubmitLabel');
+
+    if (warningBox && warningTitle && warningText) {
+      if (rows.length > 0 && eligibleCount === 0) {
+        warningBox.className = 'p-3 rounded-lg text-xs border bg-rose-500/10 border-rose-500/30 text-rose-800 dark:text-rose-300 flex items-start gap-2';
+        warningTitle.textContent = `All ${alreadyEnrolledCount} selected student(s) are already enrolled in ${selectedSessionLabel}.`;
+        warningText.innerHTML = 'Each student can only have one admission per academic session. Please select a newer Target Academic Session above, or create a new session in <a href="/sessions/" class="underline font-semibold">Academic Sessions</a> first.';
+      } else if (alreadyEnrolledCount > 0) {
+        warningBox.className = 'p-3 rounded-lg text-xs border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300 flex items-start gap-2';
+        warningTitle.textContent = `${alreadyEnrolledCount} student(s) already enrolled in ${selectedSessionLabel} will be skipped.`;
+        warningText.textContent = `${eligibleCount} eligible student(s) will be promoted to ${selectedSessionLabel}.`;
+      } else {
+        warningBox.className = 'hidden p-3 rounded-lg text-xs border flex items-start gap-2';
+      }
+    }
+
+    if (submitBtn) {
+      submitBtn.disabled = eligibleCount === 0;
+    }
+    if (submitLabel) {
+      submitLabel.textContent = eligibleCount > 0
+        ? `Promote ${eligibleCount} Eligible Student${eligibleCount === 1 ? '' : 's'}`
+        : 'No Eligible Students for Selected Session';
+    }
+  }
+
+  updateBatchEligibility();
 </script>

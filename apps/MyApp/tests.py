@@ -183,9 +183,19 @@ class DeveloperOtpEmailTests(TestCase):
 
     @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
     def test_api_developer_send_otp_endpoint_succeeds(self):
+        ch_resp = self.client.get(reverse('api_captcha_challenge') + '?scope=dev_otp')
+        self.assertEqual(ch_resp.status_code, 200)
+        token = ch_resp.json()['captcha']['token']
+        answer = _solve_captcha_for_test(token)
+
         resp = self.client.post(
             reverse('api_developer_send_otp'),
-            data={'email': AUTHORIZED_DEVELOPER_EMAIL},
+            data={
+                'email': AUTHORIZED_DEVELOPER_EMAIL,
+                'captcha_token': token,
+                'captcha_answer': answer,
+                'website_hp': '',
+            },
             content_type='application/json',
         )
         self.assertEqual(resp.status_code, 200)
@@ -1612,3 +1622,562 @@ class LogoBrandingAssetsTests(TestCase):
                 self.assertFalse(after_rm.context['settings_logo_exists'])
                 self.assertEqual(after_rm.context['software_favicon_url'], '/static/images/favicon.png')
                 self.assertEqual(self.client.get('/institute-logo/').status_code, 200)
+
+
+def _solve_captcha_for_test(token: str) -> str:
+    """
+    Test-only helper that recovers the arithmetic solution from a valid
+    TimestampSigner token using the project SECRET_KEY without exposing
+    any bypass in application views.
+    """
+    import hmac
+    from django.conf import settings
+    from django.core.signing import TimestampSigner
+    from .captcha_utils import CAPTCHA_SIGNER_SALT, _compute_answer_hash
+
+    payload = TimestampSigner(salt=CAPTCHA_SIGNER_SALT).unsign_object(token)
+    scope = payload['s']
+    nonce = payload['n']
+    expected_hash = payload['h']
+    for candidate in range(0, 100):
+        if hmac.compare_digest(expected_hash, _compute_answer_hash(scope, nonce, str(candidate))):
+            return str(candidate)
+    raise AssertionError('Could not solve test CAPTCHA token in expected integer range')
+
+
+class AntiBotCaptchaSecurityTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+        from .auth_utils import hash_password
+        from .models import User, SystemSetting
+
+        cache.clear()
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+        pw_hash, pw_salt = hash_password('sutawane@123')
+        self.owner = User.objects.create(
+            username='sutawane',
+            name='Class Owner',
+            password=pw_hash,
+            salt=pw_salt,
+            role='CLASS_OWNER',
+            is_active=True,
+        )
+
+    def _fetch_challenge(self, scope='public_inquiry'):
+        resp = self.client.get(reverse('api_captcha_challenge') + f'?scope={scope}')
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data['success'])
+        return data['captcha']
+
+    def test_captcha_challenge_endpoint_and_zero_anonymous_sessions(self):
+        import base64
+        from django.contrib.sessions.models import Session
+        from .models import SystemSetting
+
+        before_sessions = Session.objects.count()
+        for path in ('/', '/contact/', '/login/'):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200, path)
+
+        ch = self._fetch_challenge('public_inquiry')
+        self.assertTrue(ch['image_data_url'].startswith('data:image/png;base64,'))
+        raw_png = base64.b64decode(ch['image_data_url'].split(',', 1)[1])
+        self.assertTrue(raw_png.startswith(b'\x89PNG'))
+        self.assertEqual(Session.objects.count(), before_sessions)
+
+        # Invalid scope rejected cleanly
+        bad_scope = self.client.get(reverse('api_captcha_challenge') + '?scope=admin_bypass')
+        self.assertEqual(bad_scope.status_code, 400)
+
+        # Still works when license is locked so /login/ remains accessible
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'false'})
+        locked_resp = self.client.get(reverse('api_captcha_challenge') + '?scope=dev_otp')
+        self.assertEqual(locked_resp.status_code, 200)
+
+    def test_public_inquiry_blocks_bots_replays_and_honeypots_but_allows_verified_humans(self):
+        from .models import WebsiteInquiry
+
+        # 1. Missing CAPTCHA blocked before DB insert
+        resp_missing = self.client.post(
+            reverse('api_public_inquiry'),
+            data={'student_name': 'Bot User', 'phone': '9876543210'},
+            content_type='application/json',
+        )
+        self.assertEqual(resp_missing.status_code, 400)
+        self.assertTrue(resp_missing.json().get('captcha_error'))
+        self.assertIn('captcha', resp_missing.json())
+        self.assertEqual(WebsiteInquiry.objects.count(), 0)
+
+        # 2. Wrong CAPTCHA blocked AND burns single-use nonce so token cannot be brute-forced
+        ch1 = self._fetch_challenge('public_inquiry')
+        correct_ans1 = _solve_captcha_for_test(ch1['token'])
+        wrong_ans1 = '999' if correct_ans1 != '999' else '998'
+        resp_wrong = self.client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Bot Bruteforce',
+                'phone': '9876543210',
+                'captcha_token': ch1['token'],
+                'captcha_answer': wrong_ans1,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp_wrong.status_code, 400)
+        self.assertEqual(WebsiteInquiry.objects.count(), 0)
+
+        resp_burned = self.client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Bot Bruteforce Retry',
+                'phone': '9876543210',
+                'captcha_token': ch1['token'],
+                'captcha_answer': correct_ans1,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp_burned.status_code, 400)
+        self.assertEqual(WebsiteInquiry.objects.count(), 0)
+
+        # 3. Cross-scope token (login_owner) rejected on public_inquiry endpoint
+        login_ch = self._fetch_challenge('login_owner')
+        login_ans = _solve_captcha_for_test(login_ch['token'])
+        resp_cross = self.client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Cross Scope Bot',
+                'phone': '9876543210',
+                'captcha_token': login_ch['token'],
+                'captcha_answer': login_ans,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp_cross.status_code, 400)
+        self.assertEqual(WebsiteInquiry.objects.count(), 0)
+
+        # 4. Populated honeypot field rejected even with valid CAPTCHA
+        hp_ch = self._fetch_challenge('public_inquiry')
+        hp_ans = _solve_captcha_for_test(hp_ch['token'])
+        resp_hp = self.client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Honeypot Bot',
+                'phone': '9876543210',
+                'captcha_token': hp_ch['token'],
+                'captcha_answer': hp_ans,
+                'website_hp': 'https://spam-seo-links.invalid',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp_hp.status_code, 400)
+        self.assertEqual(WebsiteInquiry.objects.count(), 0)
+
+        # 5. Valid solved CAPTCHA creates WebsiteInquiry and burns token against replay
+        ok_ch = self._fetch_challenge('public_inquiry')
+        ok_ans = _solve_captcha_for_test(ok_ch['token'])
+        resp_ok = self.client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Aarav Kulkarni',
+                'phone': '9823012345',
+                'standard_course': '11th Science (PCB/PCM)',
+                'preferred_branch': 'Vaijapur (Main Campus)',
+                'message': 'Need morning batch schedule',
+                'captcha_token': ok_ch['token'],
+                'captcha_answer': ok_ans,
+                'website_hp': '',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp_ok.status_code, 200)
+        payload = resp_ok.json()
+        self.assertTrue(payload['success'], payload)
+        self.assertIn('captcha', payload)
+        self.assertEqual(WebsiteInquiry.objects.count(), 1)
+
+        # Replay of same valid token rejected
+        resp_replay = self.client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Replay Attempt',
+                'phone': '9823012345',
+                'captcha_token': ok_ch['token'],
+                'captcha_answer': ok_ans,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(resp_replay.status_code, 400)
+        self.assertEqual(WebsiteInquiry.objects.count(), 1)
+
+    def test_owner_login_requires_valid_single_use_captcha_and_blocks_bots(self):
+        # Missing CAPTCHA on valid credentials must fail
+        resp_no_cap = self.client.post(reverse('login'), {
+            'login_type': 'owner',
+            'username': 'sutawane',
+            'password': 'sutawane@123',
+        })
+        self.assertEqual(resp_no_cap.status_code, 200)
+        self.assertIsNone(self.client.session.get('user_id'))
+
+        # Wrong CAPTCHA answer must fail and burn token
+        ch = self._fetch_challenge('login_owner')
+        ans = _solve_captcha_for_test(ch['token'])
+        wrong_ans = '999' if ans != '999' else '998'
+        resp_wrong = self.client.post(reverse('login'), {
+            'login_type': 'owner',
+            'username': 'sutawane',
+            'password': 'sutawane@123',
+            'captcha_token': ch['token'],
+            'captcha_answer': wrong_ans,
+        })
+        self.assertEqual(resp_wrong.status_code, 200)
+        self.assertIsNone(self.client.session.get('user_id'))
+
+        # Reusing burned token with right answer must still fail
+        resp_reuse = self.client.post(reverse('login'), {
+            'login_type': 'owner',
+            'username': 'sutawane',
+            'password': 'sutawane@123',
+            'captcha_token': ch['token'],
+            'captcha_answer': ans,
+        })
+        self.assertEqual(resp_reuse.status_code, 200)
+        self.assertIsNone(self.client.session.get('user_id'))
+
+        # Fresh solved login_owner CAPTCHA succeeds
+        ch_ok = self._fetch_challenge('login_owner')
+        ans_ok = _solve_captcha_for_test(ch_ok['token'])
+        resp_ok = self.client.post(reverse('login'), {
+            'login_type': 'owner',
+            'username': 'sutawane',
+            'password': 'sutawane@123',
+            'captcha_token': ch_ok['token'],
+            'captcha_answer': ans_ok,
+        })
+        self.assertEqual(resp_ok.status_code, 302)
+        self.assertEqual(self.client.session.get('user_id'), str(self.owner.id))
+
+    @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
+    def test_developer_send_otp_blocks_unverified_bots_without_sending_email(self):
+        # Missing CAPTCHA -> blocked, 0 emails sent
+        r1 = self.client.post(
+            reverse('api_developer_send_otp'),
+            data={'email': AUTHORIZED_DEVELOPER_EMAIL},
+            content_type='application/json',
+        )
+        self.assertEqual(r1.status_code, 400)
+        self.assertEqual(len(mail.outbox), 0)
+
+        # Populated honeypot -> blocked, 0 emails sent
+        ch = self._fetch_challenge('dev_otp')
+        ans = _solve_captcha_for_test(ch['token'])
+        r2 = self.client.post(
+            reverse('api_developer_send_otp'),
+            data={
+                'email': AUTHORIZED_DEVELOPER_EMAIL,
+                'captcha_token': ch['token'],
+                'captcha_answer': ans,
+                'website_hp': 'bot',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(r2.status_code, 400)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_all_open_public_pages_render_captcha_widgets_cleanly(self):
+        for path in ('/', '/batches/', '/gallery/photos/', '/gallery/videos/', '/about/', '/contact/', '/login/'):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200, path)
+            body = resp.content.decode('utf-8')
+            self.assertIn('data-captcha-widget="true"', body, path)
+            self.assertIn('name="website_hp"', body, path)
+            self.assertIn('captcha.js', body, path)
+
+        self.assertIn('id="landingInquiryCaptcha"', self.client.get('/').content.decode('utf-8'))
+        self.assertIn('id="contactInquiryCaptcha"', self.client.get('/contact/').content.decode('utf-8'))
+        login_html = self.client.get('/login/').content.decode('utf-8')
+        self.assertIn('id="ownerLoginCaptcha"', login_html)
+        self.assertIn('id="devOtpCaptcha"', login_html)
+
+    def test_public_inquiry_enforces_csrf_token_after_challenge_fetch(self):
+        from django.test import Client
+        from .models import WebsiteInquiry
+
+        csrf_client = Client(enforce_csrf_checks=True)
+        ch_resp = csrf_client.get(reverse('api_captcha_challenge') + '?scope=public_inquiry')
+        self.assertEqual(ch_resp.status_code, 200)
+        self.assertIn('csrftoken', csrf_client.cookies)
+        token = ch_resp.json()['captcha']['token']
+        ans = _solve_captcha_for_test(token)
+        csrf_val = csrf_client.cookies['csrftoken'].value
+
+        # Without X-CSRFToken, CSRF middleware blocks request cleanly (403) without burning DB rows
+        no_csrf = csrf_client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Missing CSRF',
+                'phone': '9823012345',
+                'captcha_token': token,
+                'captcha_answer': ans,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(no_csrf.status_code, 403)
+        self.assertEqual(WebsiteInquiry.objects.count(), 0)
+
+        # With X-CSRFToken + solved CAPTCHA, submission succeeds
+        ok_csrf = csrf_client.post(
+            reverse('api_public_inquiry'),
+            data={
+                'student_name': 'Browser Visitor',
+                'phone': '9823012345',
+                'captcha_token': token,
+                'captcha_answer': ans,
+            },
+            content_type='application/json',
+            HTTP_X_CSRFTOKEN=csrf_val,
+        )
+        self.assertEqual(ok_csrf.status_code, 200)
+        self.assertTrue(ok_csrf.json()['success'])
+        self.assertEqual(WebsiteInquiry.objects.count(), 1)
+
+
+class WhatsAppBridgeProxyTests(TestCase):
+    def setUp(self):
+        from .auth_utils import hash_password
+        from .models import User, SystemSetting
+
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+        SystemSetting.objects.update_or_create(key='whatsapp_endpoint', defaults={'value': 'http://localhost:3000/send'})
+        pw_hash, pw_salt = hash_password('ownerpass123')
+        self.owner = User.objects.create(
+            username='owner_wa',
+            name='Owner User',
+            password=pw_hash,
+            salt=pw_salt,
+            role='CLASS_OWNER',
+            is_active=True,
+        )
+        sess = self.client.session
+        sess['user_id'] = str(self.owner.id)
+        sess.save()
+
+    def test_bridge_connection_prefers_ipv4_loopback_for_localhost(self):
+        from .views import _get_whatsapp_bridge_connection
+
+        bases, headers = _get_whatsapp_bridge_connection({
+            'whatsapp_endpoint': 'http://localhost:3000/send',
+            'whatsapp_bridge_token': 'secret-bridge-tok',
+        })
+        self.assertGreaterEqual(len(bases), 2)
+        self.assertEqual(bases[0], 'http://127.0.0.1:3000')
+        self.assertIn('http://localhost:3000', bases)
+        self.assertEqual(headers.get('X-Bridge-Token'), 'secret-bridge-tok')
+
+    def test_whatsapp_status_and_qr_proxy_handle_qr_ready_and_initializing(self):
+        import base64
+        import json
+        from unittest.mock import patch
+
+        sample_png = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+        sample_data_url = 'data:image/png;base64,' + base64.b64encode(sample_png).decode('ascii')
+
+        class _FakeResp:
+            def __init__(self, payload, status=200):
+                self._raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode('utf-8')
+                self.status = status
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_urlopen(req, timeout=2.0):
+            url = req.full_url
+            if url.endswith('/health'):
+                return _FakeResp({'success': True, 'status': 'QR_READY', 'isReady': False, 'qrDataUrl': None})
+            if url.endswith('/qr?json=true'):
+                return _FakeResp({'success': True, 'status': 'QR_READY', 'qrDataUrl': sample_data_url})
+            return _FakeResp({'success': True})
+
+        with patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            status_resp = self.client.get(reverse('api_whatsapp_status'))
+            self.assertEqual(status_resp.status_code, 200)
+            st_data = status_resp.json()
+            self.assertEqual(st_data['status'], 'QR_READY')
+            self.assertEqual(st_data['qrDataUrl'], sample_data_url)
+
+            qr_img_resp = self.client.get(reverse('api_whatsapp_qr') + '?format=img')
+            self.assertEqual(qr_img_resp.status_code, 200)
+            self.assertEqual(qr_img_resp['Content-Type'], 'image/png')
+            self.assertEqual(qr_img_resp.content, sample_png)
+
+    def test_whatsapp_action_routes_reset_to_logout_and_restart_cleanly(self):
+        import json
+        from unittest.mock import patch
+
+        called_urls = []
+
+        class _FakeActionResp:
+            def __init__(self, body):
+                self._body = json.dumps(body).encode('utf-8')
+                self.status = 200
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_urlopen(req, timeout=5.0):
+            called_urls.append((req.full_url, req.get_method()))
+            return _FakeActionResp({'success': True, 'status': 'INITIALIZING'})
+
+        with patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            r1 = self.client.post(reverse('api_whatsapp_action'), {'action': 'reset'})
+            self.assertEqual(r1.status_code, 200)
+            r2 = self.client.post(
+                reverse('api_whatsapp_action'),
+                data={'action': 'restart'},
+                content_type='application/json',
+            )
+            self.assertEqual(r2.status_code, 200)
+
+        self.assertTrue(called_urls[0][0].endswith('/logout'))
+        self.assertTrue(called_urls[1][0].endswith('/restart'))
+
+    def test_settings_page_includes_qr_reset_controls_and_no_eager_broken_img(self):
+        resp = self.client.get(reverse('settings_manage') + '?tab=whatsapp')
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn('id="resetQrSessionBtn"', html)
+        self.assertIn('id="bridgeQrDiagBox"', html)
+        self.assertIn('window.resetBridgeSessionForQr', html)
+        self.assertIn('id="bridgeQrImg" src=""', html)
+
+
+class BatchPromotionWorkflowTests(TestCase):
+    def setUp(self):
+        from datetime import datetime
+        from decimal import Decimal
+        from django.utils import timezone
+        from .auth_utils import hash_password
+        from .models import AcademicSession, Branch, Course, FeePlan, Student, StudentAdmission, SystemSetting, User
+
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+        pw_hash, pw_salt = hash_password('pass1234')
+        self.owner = User.objects.create(
+            username='batch_owner',
+            name='Batch Owner',
+            password=pw_hash,
+            salt=pw_salt,
+            role='CLASS_OWNER',
+            is_active=True,
+        )
+        session = self.client.session
+        session['user_id'] = str(self.owner.id)
+        session['user_role'] = 'CLASS_OWNER'
+        session.save()
+
+        self.branch = Branch.objects.create(name='Kopargaon', code='KPG', is_active=True)
+        self.course = Course.objects.create(name='11th - CET', code='11-CET', default_fee=Decimal('22000.00'), is_active=True)
+        self.session_curr = AcademicSession.objects.create(
+            name='2027-28',
+            display_name='2027-28',
+            start_date=timezone.make_aware(datetime(2027, 4, 1)),
+            end_date=timezone.make_aware(datetime(2028, 3, 31)),
+            is_current=True,
+            isActive=True,
+        )
+        self.session_next = AcademicSession.objects.create(
+            name='2028-29',
+            display_name='2028-29',
+            start_date=timezone.make_aware(datetime(2028, 4, 1)),
+            end_date=timezone.make_aware(datetime(2029, 3, 31)),
+            is_current=False,
+            isActive=True,
+        )
+
+        self.student1 = Student.objects.create(student_code='SC-2027-9001', full_name='Aarav Sharma', parent_phone='9876543210')
+        self.student2 = Student.objects.create(student_code='SC-2027-9002', full_name='Diya Patil', parent_phone='9876543211')
+        for idx, st in enumerate((self.student1, self.student2), start=1):
+            adm = StudentAdmission.objects.create(
+                student=st,
+                branch=self.branch,
+                session=self.session_curr,
+                roll_number=f'KPG-{idx}',
+                standard='10th Board',
+                is_active=True,
+            )
+            FeePlan.objects.create(
+                admission=adm,
+                session=self.session_curr,
+                total_fees=Decimal('20000.00'),
+                total_discount=Decimal('0.00'),
+                net_payable=Decimal('20000.00'),
+            )
+
+    def test_modal_deduplicates_students_and_selects_unenrolled_session(self):
+        resp = self.client.post(
+            reverse('batch_promote_modal'),
+            {'student_ids': [str(self.student1.id), str(self.student1.id), str(self.student2.id)]},
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertEqual(html.count('Aarav Sharma'), 1)
+        self.assertIn('Batch Promote Students (2 Selected)', html)
+        self.assertEqual(str(resp.context['target_session'].id), str(self.session_next.id))
+        self.assertIn(f'data-enrolled-sessions="{self.session_curr.id}"', html)
+
+    def test_batch_promote_creates_db_records_and_warns_when_zero_promoted(self):
+        from decimal import Decimal
+        from .models import StudentAdmission
+
+        # 1. Attempting to promote into current session (already enrolled) skips all and renders warning
+        r_same = self.client.post(
+            reverse('batch_promote'),
+            {
+                'student_ids': [str(self.student1.id), str(self.student1.id), str(self.student2.id)],
+                'target_session_id': str(self.session_curr.id),
+                'target_branch_id': 'KEEP',
+                'target_standard': '11th - CET',
+                'default_total_fees': '22000',
+            },
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(r_same.status_code, 200)
+        html_same = r_same.content.decode('utf-8')
+        self.assertIn('No Students Promoted (0 of 2)', html_same)
+        self.assertNotIn('Batch Promotion Completed!', html_same)
+
+        # 2. Promoting into next session creates admissions, fee plans, and installments in DB
+        r_next = self.client.post(
+            reverse('batch_promote'),
+            {
+                'student_ids': [str(self.student1.id), str(self.student2.id)],
+                'target_session_id': str(self.session_next.id),
+                'target_branch_id': 'KEEP',
+                'target_standard': '11th - CET',
+                'default_total_fees': '22000',
+            },
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(r_next.status_code, 200)
+        html_next = r_next.content.decode('utf-8')
+        self.assertIn('Batch Promotion Completed!', html_next)
+        self.assertEqual(
+            StudentAdmission.objects.filter(session=self.session_next, standard='11th - CET').count(),
+            2,
+        )
+        adm1 = StudentAdmission.objects.get(student=self.student1, session=self.session_next)
+        self.assertEqual(adm1.roll_number, 'KPG-1')
+        self.assertEqual(adm1.fee_plan.net_payable, Decimal('22000.00'))
+        self.assertEqual(adm1.fee_plan.installments.count(), 1)

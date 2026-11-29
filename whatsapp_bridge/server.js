@@ -16,6 +16,7 @@ const PORT = process.env.PORT || 3000;
 const BIND_HOST = process.env.BIND_HOST || '127.0.0.1';
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'http://127.0.0.1:8000';
 const BRIDGE_AUTH_TOKEN = (process.env.WHATSAPP_BRIDGE_TOKEN || '').trim();
+const INIT_WATCHDOG_MS = parseInt(process.env.WHATSAPP_INIT_TIMEOUT_MS || '45000', 10);
 
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
@@ -47,6 +48,9 @@ app.use((req, res, next) => {
     next();
 });
 
+const wwebjsAuthDir = process.env.WWEBJS_DATA_PATH || path.join(__dirname, '.wwebjs_auth');
+const wwebjsCacheDir = process.env.WWEBJS_CACHE_PATH || path.join(__dirname, '.wwebjs_cache');
+
 // Bridge State
 let bridgeState = {
     status: 'INITIALIZING', // INITIALIZING | QR_READY | AUTHENTICATING | READY | DISCONNECTED
@@ -54,6 +58,12 @@ let bridgeState = {
     qrDataUrl: null,
     connectedPhone: null,
     connectedName: null,
+    loadingPercent: null,
+    loadingMessage: null,
+    waState: null,
+    initializingSince: Date.now(),
+    stalled: false,
+    hasSavedSession: false,
     lastActive: new Date().toISOString(),
     error: null
 };
@@ -88,95 +98,379 @@ if (detectedChromium) {
     console.log(`[WhatsApp Bridge] Detected Chromium at: ${detectedChromium}`);
 }
 
-const puppeteerArgs = [
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-accelerated-2d-canvas',
-    '--no-first-run',
-    '--no-zygote',
-    '--disable-gpu'
-];
-
-const puppeteerConfig = {
-    headless: true,
-    args: puppeteerArgs
-};
-
-if (detectedChromium) {
-    puppeteerConfig.executablePath = detectedChromium;
+function buildPuppeteerConfig() {
+    const args = [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-accelerated-2d-canvas',
+        '--no-first-run',
+        '--disable-gpu'
+    ];
+    if (process.platform === 'linux') {
+        args.push('--no-zygote');
+    }
+    const cfg = {
+        headless: true,
+        args
+    };
+    if (detectedChromium) {
+        cfg.executablePath = detectedChromium;
+    }
+    return cfg;
 }
 
-const wwebjsAuthDir = process.env.WWEBJS_DATA_PATH || path.join(__dirname, '.wwebjs_auth');
+function hasSavedAuthSession(authDir) {
+    try {
+        const idxPath = path.join(authDir, 'session', 'Default', 'IndexedDB');
+        if (!fs.existsSync(idxPath)) return false;
+        const entries = fs.readdirSync(idxPath);
+        return entries.some(name => name.includes('whatsapp'));
+    } catch (e) {
+        return false;
+    }
+}
 
-// Initialize WhatsApp Client with Local Session Storage
-const client = new Client({
-    authStrategy: new LocalAuth({
-        dataPath: wwebjsAuthDir
-    }),
-    puppeteer: puppeteerConfig
-});
+function removeStaleChromeLocks(authDir) {
+    try {
+        if (!fs.existsSync(authDir)) return;
+        const lockNames = ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile', 'DevToolsActivePort'];
+        const entries = fs.readdirSync(authDir, { withFileTypes: true });
+        for (const entry of entries) {
+            if (!entry.isDirectory() || !entry.name.startsWith('session')) continue;
+            const sessionDir = path.join(authDir, entry.name);
+            for (const lockName of lockNames) {
+                const target = path.join(sessionDir, lockName);
+                try {
+                    if (fs.existsSync(target)) {
+                        fs.rmSync(target, { force: true });
+                    }
+                } catch (e) {}
+            }
+        }
+    } catch (e) {
+        console.warn('[WhatsApp Bridge] Lock cleanup warning:', e.message);
+    }
+}
 
-// Event: QR Code Received
-client.on('qr', async (qr) => {
-    bridgeState.status = 'QR_READY';
-    bridgeState.qrString = qr;
-    bridgeState.error = null;
+function clearTransientChromeCaches(authDir) {
+    try {
+        const defaultDir = path.join(authDir, 'session', 'Default');
+        if (!fs.existsSync(defaultDir)) return;
+        const cacheSubdirs = ['Service Worker', 'Cache', 'Code Cache', 'GPUCache'];
+        for (const sub of cacheSubdirs) {
+            const target = path.join(defaultDir, sub);
+            try {
+                if (fs.existsSync(target)) {
+                    fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+                }
+            } catch (e) {
+                console.warn(`[WhatsApp Bridge] Cache cleanup skip (${sub}):`, e.message);
+            }
+        }
+        console.log('[WhatsApp Bridge] Cleared transient Chromium ServiceWorker/HTTP caches while preserving session.');
+    } catch (e) {
+        console.warn('[WhatsApp Bridge] Transient cache cleanup warning:', e.message);
+    }
+}
+
+let activeClient = null;
+let activeGen = 0;
+let initWatchdogTimer = null;
+let reconnectTimer = null;
+let autoRecoveredOnce = false;
+let lifecycleChain = Promise.resolve();
+
+function clearTimers() {
+    if (initWatchdogTimer) {
+        clearTimeout(initWatchdogTimer);
+        initWatchdogTimer = null;
+    }
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+async function destroyClientSafely(clientInstance) {
+    if (!clientInstance) return;
+    let proc = null;
+    try {
+        proc = clientInstance.pupBrowser && typeof clientInstance.pupBrowser.process === 'function'
+            ? clientInstance.pupBrowser.process()
+            : null;
+    } catch (e) {}
 
     try {
-        bridgeState.qrDataUrl = await qrcode.toDataURL(qr, { width: 300, margin: 2 });
-    } catch (err) {
-        console.error('Failed to generate QR data URL:', err);
+        await Promise.race([
+            clientInstance.destroy().catch(() => {}),
+            new Promise(resolve => setTimeout(resolve, 4000))
+        ]);
+    } catch (e) {}
+
+    if (proc && !proc.killed) {
+        try {
+            proc.kill('SIGKILL');
+        } catch (e) {}
     }
+}
 
-    console.log('\n============================================================');
-    console.log(' [WhatsApp Bridge] QR CODE RECEIVED: Scan with WhatsApp phone');
-    console.log(' Open WhatsApp on phone -> Settings -> Linked Devices -> Link a Device');
-    console.log('============================================================\n');
-    qrcodeTerminal.generate(qr, { small: true });
-});
+function attachClientListeners(clientInstance, gen) {
+    clientInstance.on('loading_screen', (percent, message) => {
+        if (gen !== activeGen) return;
+        bridgeState.loadingPercent = typeof percent === 'number' ? percent : parseInt(percent, 10) || null;
+        bridgeState.loadingMessage = message || 'Loading WhatsApp Web...';
+        bridgeState.stalled = false;
+        if (bridgeState.status === 'DISCONNECTED') {
+            bridgeState.status = 'INITIALIZING';
+        }
+    });
 
-// Event: Authenticating
-client.on('authenticating', () => {
-    bridgeState.status = 'AUTHENTICATING';
-    console.log('[WhatsApp Bridge] Authenticating session...');
-});
+    clientInstance.on('qr', async (qr) => {
+        if (gen !== activeGen) return;
+        clearTimeout(initWatchdogTimer);
+        initWatchdogTimer = null;
+        autoRecoveredOnce = false;
 
-// Event: Ready (Connected and synced)
-client.on('ready', () => {
-    bridgeState.status = 'READY';
+        bridgeState.status = 'QR_READY';
+        bridgeState.qrString = qr;
+        bridgeState.error = null;
+        bridgeState.stalled = false;
+        bridgeState.loadingPercent = null;
+        bridgeState.loadingMessage = 'Scan QR code to link WhatsApp';
+        bridgeState.hasSavedSession = false;
+
+        try {
+            bridgeState.qrDataUrl = await qrcode.toDataURL(qr, { width: 300, margin: 2 });
+        } catch (err) {
+            console.error('[WhatsApp Bridge] Failed to generate QR data URL:', err);
+        }
+
+        console.log('\n============================================================');
+        console.log(' [WhatsApp Bridge] QR CODE RECEIVED: Scan with WhatsApp phone');
+        console.log(' Open WhatsApp on phone -> Settings -> Linked Devices -> Link a Device');
+        console.log('============================================================\n');
+        qrcodeTerminal.generate(qr, { small: true });
+    });
+
+    clientInstance.on('authenticated', () => {
+        if (gen !== activeGen) return;
+        bridgeState.status = 'AUTHENTICATING';
+        bridgeState.qrString = null;
+        bridgeState.qrDataUrl = null;
+        bridgeState.error = null;
+        bridgeState.stalled = false;
+        bridgeState.loadingMessage = 'Authenticated! Syncing chats...';
+        console.log('[WhatsApp Bridge] Session authenticated, syncing...');
+    });
+
+    clientInstance.on('change_state', (state) => {
+        if (gen !== activeGen) return;
+        bridgeState.waState = state;
+        if (state === 'CONFLICT') {
+            console.log('[WhatsApp Bridge] Session open on another tab/device (CONFLICT); taking over...');
+        }
+    });
+
+    clientInstance.on('ready', () => {
+        if (gen !== activeGen) return;
+        clearTimers();
+        autoRecoveredOnce = false;
+
+        bridgeState.status = 'READY';
+        bridgeState.qrString = null;
+        bridgeState.qrDataUrl = null;
+        bridgeState.error = null;
+        bridgeState.stalled = false;
+        bridgeState.loadingPercent = 100;
+        bridgeState.loadingMessage = 'Connected';
+        bridgeState.hasSavedSession = true;
+        bridgeState.lastActive = new Date().toISOString();
+
+        const info = clientInstance.info;
+        if (info) {
+            bridgeState.connectedPhone = info.wid ? info.wid.user : null;
+            bridgeState.connectedName = info.pushname || 'Sutawane Classes Admin';
+        }
+
+        console.log('\n============================================================');
+        console.log(' ✅ [WhatsApp Bridge] READY & CONNECTED TO LOCAL WHATSAPP!');
+        console.log(` Connected Account: ${bridgeState.connectedName} (${bridgeState.connectedPhone})`);
+        console.log('============================================================\n');
+    });
+
+    clientInstance.on('disconnected', (reason) => {
+        if (gen !== activeGen) return;
+        clearTimers();
+        bridgeState.status = 'DISCONNECTED';
+        bridgeState.qrString = null;
+        bridgeState.qrDataUrl = null;
+        bridgeState.connectedPhone = null;
+        bridgeState.connectedName = null;
+        bridgeState.error = reason || 'Disconnected from WhatsApp';
+        console.warn(`[WhatsApp Bridge] Disconnected (${bridgeState.error}). Scheduling recovery...`);
+
+        const shouldWipe = String(reason || '').toUpperCase().includes('LOGOUT');
+        reconnectTimer = setTimeout(() => {
+            if (gen !== activeGen) return;
+            queueClientRestart({ wipeAuth: shouldWipe, reason: `Disconnected: ${reason}` }).catch(() => {});
+        }, 4000);
+    });
+
+    clientInstance.on('auth_failure', (msg) => {
+        if (gen !== activeGen) return;
+        clearTimers();
+        bridgeState.status = 'DISCONNECTED';
+        bridgeState.qrString = null;
+        bridgeState.qrDataUrl = null;
+        bridgeState.error = msg || 'WhatsApp authentication failed';
+        console.error('[WhatsApp Bridge] Auth failure:', bridgeState.error);
+    });
+}
+
+function scheduleInitWatchdog(gen) {
+    if (initWatchdogTimer) clearTimeout(initWatchdogTimer);
+    initWatchdogTimer = setTimeout(() => {
+        if (gen !== activeGen) return;
+        if (bridgeState.status !== 'INITIALIZING') return;
+
+        if (!autoRecoveredOnce && bridgeState.hasSavedSession) {
+            autoRecoveredOnce = true;
+            console.warn('[WhatsApp Bridge] Initialization stalled >45s on saved session. Clearing transient caches & retrying...');
+            queueClientRestart({
+                wipeAuth: false,
+                clearTransientCaches: true,
+                reason: 'Watchdog cache recovery after stalled initialization'
+            }).catch(() => {});
+            return;
+        }
+
+        bridgeState.stalled = true;
+        bridgeState.error = bridgeState.hasSavedSession
+            ? 'Session restore is taking longer than expected. Click "Reset Session & Fresh QR" if you want to link again.'
+            : 'QR engine initialization is taking longer than expected. Please check network/firewall access to web.whatsapp.com or click Reset.';
+        console.warn('[WhatsApp Bridge] Watchdog notice:', bridgeState.error);
+    }, INIT_WATCHDOG_MS);
+}
+
+async function performClientRestart({ wipeAuth = false, clearTransientCaches = false, gracefulLogout = false, reason = '' } = {}) {
+    clearTimers();
+    const myGen = ++activeGen;
+    const prevClient = activeClient;
+    activeClient = null;
+
+    bridgeState.status = 'INITIALIZING';
     bridgeState.qrString = null;
     bridgeState.qrDataUrl = null;
+    bridgeState.connectedPhone = null;
+    bridgeState.connectedName = null;
+    bridgeState.loadingPercent = null;
+    bridgeState.loadingMessage = wipeAuth ? 'Wiping previous session & launching fresh QR engine...' : 'Starting WhatsApp Web engine...';
+    bridgeState.waState = null;
+    bridgeState.initializingSince = Date.now();
+    bridgeState.stalled = false;
     bridgeState.error = null;
-    bridgeState.lastActive = new Date().toISOString();
 
-    const info = client.info;
-    if (info) {
-        bridgeState.connectedPhone = info.wid ? info.wid.user : null;
-        bridgeState.connectedName = info.pushname || 'Sutawane Classes Admin';
+    if (reason) {
+        console.log(`[WhatsApp Bridge] Lifecycle transition: ${reason}`);
     }
 
-    console.log('\n============================================================');
-    console.log(' ✅ [WhatsApp Bridge] READY & CONNECTED TO LOCAL WHATSAPP!');
-    console.log(` Connected Account: ${bridgeState.connectedName} (${bridgeState.connectedPhone})`);
-    console.log('============================================================\n');
-});
+    if (prevClient) {
+        if (gracefulLogout) {
+            try {
+                await Promise.race([
+                    prevClient.logout().catch(() => {}),
+                    new Promise(resolve => setTimeout(resolve, 2500))
+                ]);
+            } catch (e) {}
+        }
+        await destroyClientSafely(prevClient);
+    }
 
-// Event: Disconnected
-client.on('disconnected', (reason) => {
-    bridgeState.status = 'DISCONNECTED';
-    bridgeState.error = reason;
-    console.warn(`[WhatsApp Bridge] Disconnected: ${reason}. Restarting client...`);
-    setTimeout(() => {
-        client.initialize().catch(err => console.error('Failed to reinitialize:', err));
-    }, 5000);
-});
+    if (wipeAuth) {
+        autoRecoveredOnce = false;
+        try {
+            if (fs.existsSync(wwebjsAuthDir)) {
+                fs.rmSync(wwebjsAuthDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+                console.log(`[WhatsApp Bridge] Deleted session directory: ${wwebjsAuthDir}`);
+            }
+        } catch (e) {
+            console.warn('[WhatsApp Bridge] Could not completely delete session directory:', e.message);
+        }
+    } else {
+        removeStaleChromeLocks(wwebjsAuthDir);
+        if (clearTransientCaches) {
+            clearTransientChromeCaches(wwebjsAuthDir);
+        }
+    }
 
-client.on('auth_failure', (msg) => {
-    bridgeState.status = 'DISCONNECTED';
-    bridgeState.error = msg;
-    console.error('[WhatsApp Bridge] Auth failure:', msg);
-});
+    bridgeState.hasSavedSession = hasSavedAuthSession(wwebjsAuthDir);
+
+    const newClient = new Client({
+        authStrategy: new LocalAuth({
+            dataPath: wwebjsAuthDir
+        }),
+        webVersionCache: {
+            type: 'local',
+            path: wwebjsCacheDir
+        },
+        takeoverOnConflict: true,
+        takeoverTimeoutMs: 5000,
+        puppeteer: buildPuppeteerConfig()
+    });
+
+    activeClient = newClient;
+    attachClientListeners(newClient, myGen);
+    scheduleInitWatchdog(myGen);
+
+    newClient.initialize().then(() => {
+        if (myGen !== activeGen) return;
+        try {
+            if (newClient.pupBrowser) {
+                newClient.pupBrowser.once('disconnected', () => {
+                    if (myGen !== activeGen) return;
+                    if (bridgeState.status !== 'DISCONNECTED') {
+                        console.warn('[WhatsApp Bridge] Chromium browser exited unexpectedly.');
+                        bridgeState.status = 'DISCONNECTED';
+                        bridgeState.qrDataUrl = null;
+                        bridgeState.qrString = null;
+                        bridgeState.error = 'Headless Chromium process closed unexpectedly.';
+                    }
+                });
+            }
+        } catch (e) {}
+    }).catch((err) => {
+        if (myGen !== activeGen) return;
+        clearTimers();
+        console.error('❌ Failed to initialize WhatsApp Web client:', err);
+        bridgeState.status = 'DISCONNECTED';
+        bridgeState.qrDataUrl = null;
+        bridgeState.qrString = null;
+        bridgeState.stalled = true;
+        bridgeState.error = err && err.message ? err.message : String(err);
+    });
+}
+
+function queueClientRestart(options = {}) {
+    lifecycleChain = lifecycleChain
+        .then(() => performClientRestart(options))
+        .catch(err => console.error('[WhatsApp Bridge] Lifecycle error:', err));
+    return lifecycleChain;
+}
+
+function buildDiagnosticsPayload() {
+    const initSec = bridgeState.status === 'INITIALIZING' && bridgeState.initializingSince
+        ? Math.max(0, Math.round((Date.now() - bridgeState.initializingSince) / 1000))
+        : 0;
+    return {
+        loadingPercent: bridgeState.loadingPercent,
+        loadingMessage: bridgeState.loadingMessage,
+        waState: bridgeState.waState,
+        initializingSeconds: initSec,
+        stalled: bridgeState.stalled,
+        hasSavedSession: bridgeState.hasSavedSession
+    };
+}
 
 // -------------------------------------------------------------
 // REST API Endpoints
@@ -193,8 +487,10 @@ app.get('/health', (req, res) => {
         connectedName: bridgeState.connectedName,
         platform: process.platform,
         chromiumPath: detectedChromium || 'bundled',
+        qrAvailable: Boolean(bridgeState.qrDataUrl),
         qrDataUrl: bridgeState.qrDataUrl || null,
         error: bridgeState.error,
+        ...buildDiagnosticsPayload(),
         timestamp: new Date().toISOString()
     });
 });
@@ -208,6 +504,8 @@ app.get('/status', (req, res) => {
         connectedName: bridgeState.connectedName,
         qrAvailable: Boolean(bridgeState.qrDataUrl),
         qrDataUrl: bridgeState.qrDataUrl || null,
+        error: bridgeState.error,
+        ...buildDiagnosticsPayload(),
         timestamp: new Date().toISOString()
     });
 });
@@ -225,7 +523,8 @@ app.get('/qr', (req, res) => {
             connectedName: bridgeState.connectedName,
             qrString: bridgeState.qrString,
             qrDataUrl: bridgeState.qrDataUrl,
-            error: bridgeState.error
+            error: bridgeState.error,
+            ...buildDiagnosticsPayload()
         });
     }
 
@@ -258,15 +557,6 @@ app.get('/qr', (req, res) => {
     }
 
     if (bridgeState.qrDataUrl) {
-        if (req.query.json === 'true' || req.headers.accept?.includes('application/json')) {
-            return res.json({
-                success: true,
-                status: bridgeState.status,
-                qrString: bridgeState.qrString,
-                qrDataUrl: bridgeState.qrDataUrl
-            });
-        }
-
         return res.send(`
             <!DOCTYPE html>
             <html>
@@ -307,21 +597,26 @@ app.get('/qr', (req, res) => {
         `);
     }
 
+    const diag = buildDiagnosticsPayload();
+    const safeStatusMsg = bridgeState.error || bridgeState.loadingMessage || 'Generating QR code, please wait a moment. (Auto-refreshing...)';
     return res.status(503).send(`
         <!DOCTYPE html>
         <html>
         <head>
             <title>Initializing Bridge</title>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
             <meta http-equiv="refresh" content="3">
             <style>
-                body { font-family: sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #f8fafc; }
-                .card { background: white; padding: 24px; border-radius: 12px; text-align: center; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+                body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #f8fafc; }
+                .card { background: white; padding: 28px; border-radius: 14px; text-align: center; box-shadow: 0 4px 16px rgba(0,0,0,0.06); max-width: 420px; }
+                .meta { font-size: 12px; color: #64748b; margin-top: 8px; }
             </style>
         </head>
         <body>
             <div class="card">
-                <h3>Initializing Local WhatsApp Bridge...</h3>
-                <p>Generating QR code, please wait a moment. (Auto-refreshing...)</p>
+                <h3>WhatsApp Bridge (${bridgeState.status})</h3>
+                <p>${String(safeStatusMsg).replace(/[<>&"]/g, '')}</p>
+                <p class="meta">Elapsed: ${diag.initializingSeconds}s${diag.loadingPercent !== null ? ` • Progress: ${diag.loadingPercent}%` : ''}</p>
             </div>
         </body>
         </html>
@@ -331,14 +626,14 @@ app.get('/qr', (req, res) => {
 // 3. Send Message API (Text and Optional Media / PDF)
 app.post('/send', async (req, res) => {
     try {
-        if (bridgeState.status !== 'READY') {
+        if (bridgeState.status !== 'READY' || !activeClient) {
             return res.status(503).json({
                 success: false,
                 error: `WhatsApp Bridge is not ready (Current Status: ${bridgeState.status}). Please link your phone via /qr first.`
             });
         }
 
-        const { to, phone, recipient, message, text, file_base64, file_url, filename, mimetype } = req.body;
+        const { to, phone, recipient, message, text, file_base64, filename, mimetype } = req.body;
         const targetNumber = to || phone || recipient;
         const msgText = message || text || '';
 
@@ -359,9 +654,9 @@ app.post('/send', async (req, res) => {
                 file_base64,
                 filename || 'document.pdf'
             );
-            sendResult = await client.sendMessage(chatId, media, { caption: msgText });
+            sendResult = await activeClient.sendMessage(chatId, media, { caption: msgText });
         } else {
-            sendResult = await client.sendMessage(chatId, msgText);
+            sendResult = await activeClient.sendMessage(chatId, msgText);
         }
 
         bridgeState.lastActive = new Date().toISOString();
@@ -387,52 +682,15 @@ app.post('/send', async (req, res) => {
 app.post(['/logout', '/unlink', '/reset'], async (req, res) => {
     try {
         console.log('[WhatsApp Bridge] Received unlink/reset command...');
-
-        // 1. Try graceful client logout if possible
-        try {
-            await client.logout();
-        } catch (e) {
-            console.log('[WhatsApp Bridge] Graceful logout bypassed:', e.message);
-        }
-
-        // 2. Destroy running browser instance
-        try {
-            await client.destroy();
-        } catch (e) {
-            console.log('[WhatsApp Bridge] Client destroy warning:', e.message);
-        }
-
-        // 3. Completely delete .wwebjs_auth directory to wipe all previous sessions
-        const sessionPath = path.join(__dirname, '.wwebjs_auth');
-        try {
-            if (fs.existsSync(sessionPath)) {
-                fs.rmSync(sessionPath, { recursive: true, force: true });
-                console.log('[WhatsApp Bridge] Deleted .wwebjs_auth session storage.');
-            }
-        } catch (e) {
-            console.warn('[WhatsApp Bridge] Could not delete .wwebjs_auth:', e.message);
-        }
-
-        // 4. Reset state
-        bridgeState.status = 'INITIALIZING';
-        bridgeState.connectedPhone = null;
-        bridgeState.connectedName = null;
-        bridgeState.qrString = null;
-        bridgeState.qrDataUrl = null;
-        bridgeState.error = null;
-
-        // 5. Reinitialize client for a brand-new QR scan
-        setTimeout(() => {
-            console.log('[WhatsApp Bridge] Re-initializing client to generate brand-new QR code...');
-            client.initialize().catch(err => {
-                console.error('Failed to reinitialize:', err);
-                bridgeState.status = 'DISCONNECTED';
-                bridgeState.error = err.message || String(err);
-            });
-        }, 1000);
+        queueClientRestart({
+            wipeAuth: true,
+            gracefulLogout: bridgeState.status === 'READY',
+            reason: 'User triggered session unlink/reset'
+        });
 
         return res.json({
             success: true,
+            status: 'INITIALIZING',
             message: 'WhatsApp session unlinked and wiped. Generating brand-new QR code...'
         });
     } catch (err) {
@@ -444,18 +702,12 @@ app.post(['/logout', '/unlink', '/reset'], async (req, res) => {
 // 5. Restart Bridge
 app.post('/restart', async (req, res) => {
     try {
-        bridgeState.status = 'INITIALIZING';
-        bridgeState.error = null;
-        bridgeState.qrDataUrl = null;
-        try { await client.destroy(); } catch (e) {}
-        setTimeout(() => {
-            client.initialize().catch(err => {
-                console.error('Failed to initialize WhatsApp Web client on restart:', err);
-                bridgeState.status = 'DISCONNECTED';
-                bridgeState.error = err.message || String(err);
-            });
-        }, 1000);
-        return res.json({ success: true, message: 'Bridge restart triggered' });
+        queueClientRestart({
+            wipeAuth: false,
+            clearTransientCaches: true,
+            reason: 'Manual bridge restart requested'
+        });
+        return res.json({ success: true, status: 'INITIALIZING', message: 'Bridge restart triggered cleanly.' });
     } catch (err) {
         return res.status(500).json({ success: false, error: err.message });
     }
@@ -470,9 +722,5 @@ app.listen(PORT, BIND_HOST, () => {
     console.log(` Send API: POST http://${BIND_HOST}:${PORT}/send`);
     console.log(`============================================================\n`);
 
-    client.initialize().catch(err => {
-        console.error('❌ Failed to initialize WhatsApp Web client:', err);
-        bridgeState.status = 'DISCONNECTED';
-        bridgeState.error = err.message || String(err);
-    });
+    queueClientRestart({ wipeAuth: false, clearTransientCaches: true, reason: 'Initial gateway startup' });
 });

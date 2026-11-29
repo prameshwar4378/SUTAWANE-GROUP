@@ -615,6 +615,7 @@
         </div>
 
         <form id="contactPageForm" onsubmit="handleContactPageSubmit(event)">
+          {% csrf_token %}
           <!-- 1. Student / Parent Name -->
           <div class="modern-form-group">
             <label for="contact_student_name">Student or Parent Full Name *</label>
@@ -660,6 +661,8 @@
             <label for="contact_message">Any Specific Question or Goal (Optional)</label>
             <textarea id="contact_message" class="modern-form-textarea" rows="2" placeholder="e.g. Looking for hostel guidance, daily timetable details, or scholarship inquiry..."></textarea>
           </div>
+
+          {% include 'includes/captcha_widget.html' with widget_id='contactInquiryCaptcha' captcha_scope='public_inquiry' autoload='true' widget_compact=True captcha_required=True %}
 
           <button type="submit" class="btn-taskharbor-primary" style="width:100%;justify-content:center;padding:0.95rem;font-size:1rem;margin-top:0.5rem;">
             <span id="formSubmitBtnText">Submit via WhatsApp ({% if website_campuses.0 %}{{ website_campuses.0.phone }}{% else %}+91 98814 65883{% endif %})</span>
@@ -907,6 +910,7 @@
 
   function handleContactPageSubmit(e) {
     e.preventDefault();
+    const formEl = document.getElementById('contactPageForm');
     const name = document.getElementById('contact_student_name').value.trim();
     const phone = document.getElementById('contact_phone').value.trim();
     const branchSelect = document.getElementById('contact_branch');
@@ -918,30 +922,9 @@
 
     const mentorName = currCampus.person || "Prof. Sutawane Sir";
     const mentorPhone = currCampus.phone || "+91 98814 65883";
-    const targetWhatsApp = currCampus.phoneWhatsApp || (currCampus.phoneRaw && currCampus.phoneRaw.length >= 10 
+    const targetWhatsApp = currCampus.phoneWhatsApp || (currCampus.phoneRaw && currCampus.phoneRaw.length >= 10
       ? (currCampus.phoneRaw.startsWith('91') ? currCampus.phoneRaw : '91' + currCampus.phoneRaw.slice(-10))
       : "919881465883");
-
-    // Ingest lead into internal software database asynchronously
-    try {
-      fetch('/api/public/inquiry/', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          student_name: name,
-          phone: phone,
-          standard_course: standard,
-          preferred_branch: branchDisplayName,
-          message: msg
-        })
-      }).catch(function(err) {
-        console.warn('Contact page lead sync:', err);
-      });
-    } catch (err) {
-      console.warn(err);
-    }
 
     const text = `*New 3-Day Demo & Counseling Inquiry - Sutawane Group*\n\n` +
                  `*Student/Parent Name:* ${name}\n` +
@@ -955,7 +938,20 @@
     const encoded = encodeURIComponent(text);
     const waUrl = `https://wa.me/${targetWhatsApp}?text=${encoded}`;
 
-    window.open(waUrl, '_blank');
+    if (window.SutawaneCaptcha) {
+      window.SutawaneCaptcha.submitPublicInquiry({
+        formEl: formEl,
+        widgetId: 'contactInquiryCaptcha',
+        inquiryPayload: {
+          student_name: name,
+          phone: phone,
+          standard_course: standard,
+          preferred_branch: branchDisplayName,
+          message: msg
+        },
+        waUrl: waUrl
+      });
+    }
   }
 </script>
 {% endblock %}

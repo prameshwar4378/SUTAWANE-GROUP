@@ -13,6 +13,7 @@ urlpatterns = [
     path('logout/', views.logout_view, name='logout'),
     path('api/developer/send-otp/', views.api_developer_send_otp_view, name='api_developer_send_otp'),
     path('api/developer/verify-otp/', views.api_developer_verify_otp_view, name='api_developer_verify_otp'),
+    path('api/captcha/challenge/', views.api_captcha_challenge_view, name='api_captcha_challenge'),
     path('switch-branch/<str:branch_id>/', views.switch_branch_view, name='switch_branch'),
     path('switch-session/<str:session_id>/', views.switch_session_view, name='switch_session'),
     path('toggle-sidebar/', views.toggle_sidebar_view, name='toggle_sidebar'),

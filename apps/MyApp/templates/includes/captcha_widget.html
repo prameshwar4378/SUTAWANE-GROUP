@@ -1,0 +1,85 @@
+{# Reusable Self-Hosted Anti-Bot CAPTCHA + Honeypot Widget #}
+<div
+  id="{{ widget_id }}"
+  class="sc-captcha-widget{% if widget_compact %} sc-captcha-compact{% endif %}{% if captcha_has_error %} is-error{% endif %}"
+  data-captcha-widget="true"
+  data-captcha-scope="{{ captcha_scope }}"
+  data-autoload="{% if autoload == 'false' %}false{% else %}true{% endif %}"
+  data-native-submit="{% if native_submit %}true{% else %}false{% endif %}"
+  data-loaded-at="{% if initial_captcha %}initial{% endif %}"
+>
+  <div class="sc-captcha-header">
+    <label class="sc-captcha-label" for="{{ widget_id }}_answer">
+      <span aria-hidden="true">&#128737;&#65039;</span>
+      <span>{{ captcha_label|default:"Security Verification *" }}</span>
+    </label>
+    <span class="sc-captcha-hint">Solve math puzzle</span>
+  </div>
+
+  <!-- Offscreen Honeypot Trap (hidden from human visitors, flags automated form bots) -->
+  <div class="sc-hp-trap" aria-hidden="true">
+    <label for="{{ widget_id }}_hp">Leave this field empty</label>
+    <input
+      type="text"
+      id="{{ widget_id }}_hp"
+      name="website_hp"
+      tabindex="-1"
+      autocomplete="off"
+      value=""
+    />
+  </div>
+
+  <input
+    type="hidden"
+    name="captcha_token"
+    id="{{ widget_id }}_token"
+    data-captcha-token
+    value="{% if initial_captcha %}{{ initial_captcha.token }}{% endif %}"
+  />
+
+  <div class="sc-captcha-row">
+    <div class="sc-captcha-img-wrap">
+      <img
+        id="{{ widget_id }}_img"
+        data-captcha-img
+        src="{% if initial_captcha %}{{ initial_captcha.image_data_url }}{% endif %}"
+        alt="Math security verification image"
+        class="sc-captcha-img"
+        {% if not initial_captcha %}style="display:none;"{% endif %}
+      />
+      <div
+        data-captcha-loading
+        class="sc-captcha-loading"
+        {% if initial_captcha %}style="display:none;"{% endif %}
+      >
+        Loading check...
+      </div>
+      <button
+        type="button"
+        class="sc-captcha-refresh"
+        data-captcha-refresh
+        title="Refresh security puzzle"
+        aria-label="Refresh security puzzle"
+      >
+        &#8635;
+      </button>
+    </div>
+
+    <div class="sc-captcha-input-wrap">
+      <input
+        type="text"
+        inputmode="numeric"
+        maxlength="4"
+        autocomplete="off"
+        id="{{ widget_id }}_answer"
+        name="captcha_answer"
+        data-captcha-answer
+        class="sc-captcha-input"
+        placeholder="Answer"
+        {% if captcha_required %}required{% endif %}
+      />
+    </div>
+  </div>
+
+  <div class="sc-captcha-error" data-captcha-error {% if not captcha_error_text %}style="display:none;"{% endif %}>{{ captcha_error_text|default:"" }}</div>
+</div>
