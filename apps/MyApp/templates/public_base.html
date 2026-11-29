@@ -18,7 +18,8 @@
   {% endif %}
   
   <!-- Favicon -->
-  <link rel="icon" type="image/png" href="{% static 'images/favicon.png' %}">
+  <link rel="icon" type="{{ software_favicon_mime|default:'image/png' }}" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
+  <link rel="apple-touch-icon" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
   
   <!-- Plus Jakarta Sans Typography -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -27,7 +28,7 @@
 
   <!-- Modern Light SaaS & Education Stylesheet -->
   <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}">
-  <script src="{% static 'js/app.js' %}?v=1.7" defer></script>
+  <script src="{% static 'js/app.js' %}?v=1.9" defer></script>
   <style>
     .page-progress-bar {
       position: fixed !important;
@@ -597,7 +598,7 @@
           <a href="{% url 'landing' %}" class="modern-brand" aria-label="Sutawane Classes Home">
             <div class="modern-logo-box">
               {% if active_logo_url %}
-                <img src="{{ active_logo_url }}" alt="Sutawane Classes Logo">
+                <img src="{{ active_logo_url }}" alt="{{ institute_name|default:'Sutawane Classes' }} Logo" onerror="this.onerror=null; this.src='/static/images/logo-master.png';">
               {% else %}
                 <span>SC</span>
               {% endif %}
@@ -677,7 +678,13 @@
   <div class="modern-mobile-drawer" id="mobileDrawer" aria-hidden="true">
     <div class="drawer-header">
       <div class="modern-brand">
-        <div class="modern-logo-box" style="width:36px;height:36px;font-size:1rem;">SC</div>
+        <div class="modern-logo-box" style="width:36px;height:36px;font-size:1rem;">
+          {% if active_logo_url %}
+            <img src="{{ active_logo_url }}" alt="{{ institute_name|default:'Sutawane Classes' }} Logo" onerror="this.onerror=null; this.src='/static/images/logo-master.png';">
+          {% else %}
+            <span>SC</span>
+          {% endif %}
+        </div>
         <div>
           <div class="modern-brand-name" style="font-size:1.05rem;">Sutawane Classes</div>
           <div class="modern-brand-tag" style="font-size:0.7rem;">Vaijapur</div>
@@ -756,7 +763,13 @@
         <!-- Col 1: Brand & Mission -->
         <div>
           <a href="{% url 'landing' %}" class="modern-brand" style="margin-bottom:1.25rem;">
-            <div class="modern-logo-box" style="box-shadow:0 0 20px rgba(37,99,235,0.4);">SC</div>
+            <div class="modern-logo-box" style="box-shadow:0 0 20px rgba(37,99,235,0.4);">
+              {% if active_logo_url %}
+                <img src="{{ active_logo_url }}" alt="{{ institute_name|default:'Sutawane Classes' }} Logo" onerror="this.onerror=null; this.src='/static/images/logo-master.png';">
+              {% else %}
+                <span>SC</span>
+              {% endif %}
+            </div>
             <div>
               <div class="footer-brand-title">{{ institute_name|default:'Sutawane Group of Education' }}</div>
               <div class="footer-brand-tag">Academy of Excellence · Vaijapur</div>

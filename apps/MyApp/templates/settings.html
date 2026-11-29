@@ -385,9 +385,11 @@
           <div class="p-4 sm:p-5 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-muted/20">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div class="flex items-center gap-4">
-                <div class="w-16 h-16 rounded-xl border border-dashed border-border bg-white dark:bg-slate-900 flex items-center justify-center shrink-0 overflow-hidden shadow-2xs">
-                  {% if settings.logo_url %}
-                    <img src="{{ settings.logo_url }}" alt="Class Logo" class="w-full h-full object-contain p-1.5">
+                <div id="settingsMasterLogoBox" class="w-16 h-16 rounded-xl border border-dashed border-border bg-white dark:bg-slate-900 flex items-center justify-center shrink-0 overflow-hidden shadow-2xs">
+                  {% if settings_logo_exists %}
+                    <img id="settingsMasterLogoPreview" src="{{ settings_logo_preview_url }}" alt="Class Logo" class="w-full h-full object-contain p-1.5" onerror="this.onerror=null;this.src='/static/images/logo-master.png';">
+                  {% elif settings_logo_missing %}
+                    <i data-lucide="image-off" class="w-7 h-7 text-amber-500"></i>
                   {% else %}
                     <i data-lucide="graduation-cap" class="w-7 h-7 text-muted-foreground/50"></i>
                   {% endif %}
@@ -395,14 +397,16 @@
                 <div class="space-y-1">
                   <div class="flex items-center gap-2">
                     <span class="text-xs font-bold text-foreground">Class / Institute Official Logo</span>
-                    {% if settings.logo_url %}
+                    {% if settings_logo_exists %}
                       <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">Active</span>
+                    {% elif settings_logo_missing %}
+                      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20">File Missing — Re-upload</span>
                     {% else %}
                       <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-muted-foreground">Default Fallback</span>
                     {% endif %}
                   </div>
                   <p class="text-[11px] text-muted-foreground">
-                    Printed on official student fee receipts, ID cards, and statements. Supports PNG, JPG, JPEG, WEBP or SVG (Max 5 MB).
+                    Used as software icon, sidebar logo, login branding, and default header for statements &amp; receipts. Supports PNG, JPG, JPEG or WEBP (Max 5 MB).
                   </p>
                 </div>
               </div>
@@ -2540,10 +2544,45 @@
     type="file"
     name="logo"
     id="masterLogoFileInput"
-    accept="image/png, image/jpeg, image/webp, image/svg+xml"
-    onchange="document.getElementById('masterLogoUploadForm').submit()"
+    accept="image/png, image/jpeg, image/webp"
+    onchange="handleMasterLogoSelect(this)"
   >
 </form>
+
+<script>
+  function handleMasterLogoSelect(input) {
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    if (!['png', 'jpg', 'jpeg', 'webp'].includes(ext)) {
+      alert('Unsupported image format. Please choose a PNG, JPG, JPEG, or WEBP file.');
+      input.value = '';
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      alert('Logo file size must not exceed 5 MB.');
+      input.value = '';
+      return;
+    }
+    const previewBox = document.getElementById('settingsMasterLogoBox');
+    const form = document.getElementById('masterLogoUploadForm');
+    if (previewBox && typeof FileReader !== 'undefined') {
+      const reader = new FileReader();
+      reader.onload = function(ev) {
+        const img = document.createElement('img');
+        img.id = 'settingsMasterLogoPreview';
+        img.src = ev.target.result;
+        img.alt = 'Class Logo';
+        img.className = 'w-full h-full object-contain p-1.5';
+        previewBox.replaceChildren(img);
+        if (form) form.submit();
+      };
+      reader.readAsDataURL(file);
+    } else if (form) {
+      form.submit();
+    }
+  }
+</script>
 
 <form method="POST" action="{% url 'settings_manage' %}" id="masterLogoRemoveForm" class="hidden">
   {% csrf_token %}

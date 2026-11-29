@@ -1,3 +1,4 @@
+import hashlib
 import os
 from django.conf import settings as django_settings
 from .models import Branch, AcademicSession, SystemSetting, User, WebsiteCampus
@@ -10,6 +11,106 @@ from .cache_utils import (
     invalidate_context_cache,
     TTL_CONTEXT,
 )
+
+
+def normalize_media_url(raw_url):
+    """Normalizes legacy /api/uploads/ media paths to canonical /media/ paths."""
+    val = str(raw_url or '').strip()
+    if val.startswith('/api/uploads/'):
+        val = val.replace('/api/uploads/', '/media/', 1)
+    return val
+
+
+def resolve_media_disk_path(raw_url):
+    """Safely resolves a /media/... URL inside MEDIA_ROOT and returns its path if it exists on disk."""
+    clean = normalize_media_url(raw_url)
+    if not clean.startswith('/media/'):
+        return None
+    rel_p = clean[len('/media/'):].lstrip('/\\')
+    if not rel_p or '..' in rel_p.replace('\\', '/').split('/'):
+        return None
+    media_root_real = os.path.realpath(str(django_settings.MEDIA_ROOT))
+    candidate_real = os.path.realpath(os.path.join(media_root_real, rel_p.replace('/', os.sep)))
+    try:
+        if os.path.commonpath([media_root_real, candidate_real]) != media_root_real or candidate_real == media_root_real:
+            return None
+    except ValueError:
+        return None
+    if os.path.isfile(candidate_real):
+        return candidate_real
+    return None
+
+
+def get_logo_mime_type(path_or_url):
+    """Returns appropriate image MIME type for <link rel='icon'> and HTTP responses."""
+    ext = os.path.splitext(str(path_or_url or '').split('?', 1)[0])[1].lower()
+    if ext in ('.jpg', '.jpeg'):
+        return 'image/jpeg'
+    if ext == '.webp':
+        return 'image/webp'
+    return 'image/png'
+
+
+def _cached_media_exists(clean_media_url):
+    """Checks whether a /media/... file exists under current MEDIA_ROOT using context-versioned cache."""
+    media_root_real = os.path.realpath(str(django_settings.MEDIA_ROOT))
+    digest = hashlib.md5(f"{media_root_real}:{clean_media_url}".encode('utf-8')).hexdigest()[:16]
+    cache_key = build_cache_key('context', f"media_exists_{digest}")
+    exists = safe_cache_get(cache_key)
+    if exists is None:
+        exists = bool(resolve_media_disk_path(clean_media_url))
+        safe_cache_set(cache_key, exists, 600)
+    return bool(exists)
+
+
+def resolve_master_logo_context(raw_logo_url):
+    """
+    Resolves the central Settings official logo for software branding, sidebar, login, public portal, and favicon.
+    Deliberately independent of branch billing logos, and routes custom uploads through /institute-logo/
+    so Django serves directly from MEDIA_ROOT even if reverse-proxy /media/ paths differ.
+    """
+    normalized = normalize_media_url(raw_logo_url)
+    if normalized.startswith('/media/'):
+        if _cached_media_exists(normalized):
+            ver = hashlib.md5(normalized.encode('utf-8')).hexdigest()[:12]
+            return {
+                'raw_url': normalized,
+                'exists_on_disk': True,
+                'is_missing': False,
+                'logo_version': ver,
+                'software_logo_url': f"/institute-logo/?v={ver}",
+                'software_favicon_url': f"/institute-logo/?kind=favicon&v={ver}",
+                'software_favicon_mime': get_logo_mime_type(normalized),
+            }
+        return {
+            'raw_url': normalized,
+            'exists_on_disk': False,
+            'is_missing': True,
+            'logo_version': '',
+            'software_logo_url': '/static/images/logo-master.png',
+            'software_favicon_url': '/static/images/favicon.png',
+            'software_favicon_mime': 'image/png',
+        }
+    if normalized.startswith('/static/'):
+        ver = hashlib.md5(normalized.encode('utf-8')).hexdigest()[:12]
+        return {
+            'raw_url': normalized,
+            'exists_on_disk': True,
+            'is_missing': False,
+            'logo_version': ver,
+            'software_logo_url': normalized,
+            'software_favicon_url': normalized,
+            'software_favicon_mime': get_logo_mime_type(normalized),
+        }
+    return {
+        'raw_url': '',
+        'exists_on_disk': False,
+        'is_missing': False,
+        'logo_version': '',
+        'software_logo_url': '/static/images/logo-master.png',
+        'software_favicon_url': '/static/images/favicon.png',
+        'software_favicon_mime': 'image/png',
+    }
 
 
 def get_cached_website_campuses():
@@ -125,14 +226,23 @@ def get_branch_branding(branch=None):
     """
     settings = get_cached_settings_dict()
     master_name = settings.get('institute_name', 'Sutawane Classes')
-    master_logo = settings.get('logo_url') or '/static/images/logo-master.png'
+    master_logo_ctx = resolve_master_logo_context(settings.get('logo_url'))
+    master_logo = normalize_media_url(settings.get('logo_url')) or '/static/images/logo-master.png'
     master_address = settings.get('address', '')
     master_phone = settings.get('phone', '')
     master_email = settings.get('email', '')
     master_tagline = settings.get('tagline', '')
     if branch:
         b_class_name = getattr(branch, 'class_name', None) or master_name
-        b_logo = branch.logo_url or master_logo
+        branch_raw_logo = normalize_media_url(branch.logo_url)
+        b_logo = branch_raw_logo or master_logo
+        if branch_raw_logo and branch_raw_logo.startswith('/media/') and _cached_media_exists(branch_raw_logo):
+            b_ver = hashlib.md5(branch_raw_logo.encode('utf-8')).hexdigest()[:12]
+            b_display_logo = f"/branch-logo/{branch.id}/?v={b_ver}"
+        elif branch_raw_logo and branch_raw_logo.startswith('/static/'):
+            b_display_logo = branch_raw_logo
+        else:
+            b_display_logo = master_logo_ctx['software_logo_url']
         b_address = branch.address or master_address
         b_phone = branch.phone or master_phone
         b_email = getattr(branch, 'email', None) or master_email
@@ -146,6 +256,7 @@ def get_branch_branding(branch=None):
             'email': b_email,
             'tagline': b_tagline,
             'logo_url': b_logo,
+            'display_logo_url': b_display_logo,
             'is_branch_specific': bool(getattr(branch, 'class_name', None) or branch.logo_url),
         }
     return {
@@ -157,6 +268,7 @@ def get_branch_branding(branch=None):
         'email': master_email,
         'tagline': master_tagline,
         'logo_url': master_logo,
+        'display_logo_url': master_logo_ctx['software_logo_url'],
         'is_branch_specific': False,
     }
 
@@ -258,31 +370,18 @@ def global_context(request):
                     except Exception:
                         pass
 
-        # 3. System Branding & Settings (In-Memory Cached with Dedicated Branch Branding)
+        # 3. System Branding & Settings (Keep Branch Billing Separate from Software UI Branding)
         raw_settings_dict = get_cached_settings_dict()
         settings_dict = sanitize_settings_for_context(raw_settings_dict)
         branch_branding = get_branch_branding(selected_branch)
         institute_name = branch_branding['class_name']
-        
-        # Branch Logo fallback
-        active_logo_url = branch_branding['logo_url']
 
-        if active_logo_url and active_logo_url.startswith('/api/uploads/'):
-            active_logo_url = active_logo_url.replace('/api/uploads/', '/media/')
-
-        # Validate file exists on disk if it points to /media/ (versioned cache key in context namespace)
-        if active_logo_url and active_logo_url.startswith('/media/'):
-            cache_key = build_cache_key('context', f"logo_exists_{active_logo_url}")
-            exists_on_disk = safe_cache_get(cache_key)
-            if exists_on_disk is None:
-                rel_p = active_logo_url[len('/media/'):]
-                full_p = os.path.join(django_settings.MEDIA_ROOT, rel_p.replace('/', os.sep))
-                exists_on_disk = os.path.exists(full_p)
-                safe_cache_set(cache_key, exists_on_disk, 600)
-            if not exists_on_disk:
-                active_logo_url = '/static/images/logo-master.png'
-        elif not active_logo_url:
-            active_logo_url = '/static/images/logo-master.png'
+        # Software Logo & Icon ALWAYS follow central Settings Official Logo (never overridden by branch billing logo)
+        master_logo_ctx = resolve_master_logo_context(settings_dict.get('logo_url'))
+        active_logo_url = master_logo_ctx['software_logo_url']
+        software_favicon_url = master_logo_ctx['software_favicon_url']
+        software_favicon_mime = master_logo_ctx['software_favicon_mime']
+        has_custom_software_logo = master_logo_ctx['exists_on_disk']
 
         # 4. UI Preferences
         is_sidebar_collapsed = bool(session.get('is_sidebar_collapsed', False))
@@ -304,6 +403,10 @@ def global_context(request):
             'active_branch_branding': branch_branding,
             'institute_name': institute_name,
             'active_logo_url': active_logo_url,
+            'software_logo_url': active_logo_url,
+            'software_favicon_url': software_favicon_url,
+            'software_favicon_mime': software_favicon_mime,
+            'has_custom_software_logo': has_custom_software_logo,
             'current_user': current_user,
             'is_developer': is_developer,
             'is_class_owner': is_class_owner,
@@ -343,6 +446,10 @@ def global_context(request):
             },
             'institute_name': 'Sutawane Classes',
             'active_logo_url': '/static/images/logo-master.png',
+            'software_logo_url': '/static/images/logo-master.png',
+            'software_favicon_url': '/static/images/favicon.png',
+            'software_favicon_mime': 'image/png',
+            'has_custom_software_logo': False,
             'current_user': None,
             'is_developer': False,
             'is_class_owner': False,

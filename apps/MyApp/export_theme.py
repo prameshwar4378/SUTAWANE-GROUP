@@ -183,6 +183,8 @@ def get_logo_path(branch_logo=None):
     # 1. Branch logo
     if branch_logo:
         clean_logo = str(branch_logo).strip()
+        if clean_logo.startswith('/api/uploads/'):
+            clean_logo = clean_logo.replace('/api/uploads/', '/media/', 1)
         if clean_logo.startswith('/media/'):
             rel = clean_logo[len('/media/'):].replace('/', os.sep)
             p = os.path.join(settings.MEDIA_ROOT, rel)
@@ -192,11 +194,14 @@ def get_logo_path(branch_logo=None):
             return clean_logo
 
     # 2. Master logo from SystemSetting (Settings Page)
+    sett = None
     try:
         from .models import SystemSetting
         sett = SystemSetting.objects.filter(key='logo_url').first()
         if sett and sett.value:
             clean_val = sett.value.strip()
+            if clean_val.startswith('/api/uploads/'):
+                clean_val = clean_val.replace('/api/uploads/', '/media/', 1)
             if clean_val.startswith('/media/'):
                 rel = clean_val[len('/media/'):].replace('/', os.sep)
                 p = os.path.join(settings.MEDIA_ROOT, rel)
@@ -207,23 +212,19 @@ def get_logo_path(branch_logo=None):
     except Exception:
         pass
 
-    # 3. Check MEDIA_ROOT/photos directory for uploaded logo
-    photos_dir = os.path.join(settings.MEDIA_ROOT, 'photos')
-    if os.path.exists(photos_dir):
-        try:
-            files = sorted(os.listdir(photos_dir), reverse=True)
-            for f in files:
-                if f.startswith('logo-master') and os.path.splitext(f)[1].lower() in ('.png', '.jpg', '.jpeg', '.webp'):
-                    p = os.path.join(photos_dir, f)
-                    if os.path.exists(p):
-                        return p
-            for f in files:
-                if f.startswith('logo-branch') and os.path.splitext(f)[1].lower() in ('.png', '.jpg', '.jpeg', '.webp'):
-                    p = os.path.join(photos_dir, f)
-                    if os.path.exists(p):
-                        return p
-        except Exception:
-            pass
+    # 3. Check MEDIA_ROOT/photos directory ONLY when logo_url SystemSetting has never been explicitly configured/cleared
+    if sett is None:
+        photos_dir = os.path.join(settings.MEDIA_ROOT, 'photos')
+        if os.path.exists(photos_dir):
+            try:
+                files = sorted(os.listdir(photos_dir), reverse=True)
+                for f in files:
+                    if f.startswith('logo-master') and os.path.splitext(f)[1].lower() in ('.png', '.jpg', '.jpeg', '.webp'):
+                        p = os.path.join(photos_dir, f)
+                        if os.path.exists(p):
+                            return p
+            except Exception:
+                pass
 
     # 4. App static images in apps/MyApp/static/images
     app_static = os.path.join(settings.BASE_DIR, 'apps', 'MyApp', 'static', 'images')

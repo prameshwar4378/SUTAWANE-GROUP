@@ -107,10 +107,12 @@ if (detectedChromium) {
     puppeteerConfig.executablePath = detectedChromium;
 }
 
+const wwebjsAuthDir = process.env.WWEBJS_DATA_PATH || path.join(__dirname, '.wwebjs_auth');
+
 // Initialize WhatsApp Client with Local Session Storage
 const client = new Client({
     authStrategy: new LocalAuth({
-        dataPath: path.join(__dirname, '.wwebjs_auth')
+        dataPath: wwebjsAuthDir
     }),
     puppeteer: puppeteerConfig
 });

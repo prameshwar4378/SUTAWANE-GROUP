@@ -28,10 +28,20 @@ MANIFEST
 
 # Environment & Secrets (Never commit secrets to git!)
 .env
-.env.production
-.env.local
+.env.*
+!.env.example
+!.env.production.example
 local_settings.py
 cache_storage/
+
+# Local SQLite DBs & WAL/SHM/Journals & PostgreSQL Dumps (Never track runtime DBs in git!)
+db.sqlite3
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
+*.db
+*.dump
 
 # Generated staticfiles (generated via collectstatic) & User uploads
 staticfiles/
@@ -41,11 +51,8 @@ media/
 *.log
 logs/
 
-# SQLite WAL/SHM
-*.sqlite3-shm
-*.sqlite3-wal
-
 # Backups
+data/
 data/backups/
 *.zip
 
@@ -53,6 +60,7 @@ data/backups/
 node_modules/
 .wwebjs_auth/
 .wwebjs_cache/
+whatsapp_bridge/session/
 
 # OS generated
 .DS_Store

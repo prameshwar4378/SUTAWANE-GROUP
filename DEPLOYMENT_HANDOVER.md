@@ -37,23 +37,22 @@ All files for Sutawane Classes are deployed under the dedicated `sutawane` user:
     sutawane_classes/             -> Cloned Git repository & Django application root
         manage.py
         requirements.txt
-        .env                      -> Production environment file (Permissions: 600)
-        db.sqlite3                -> Production database
+        .env                      -> Production environment file (Permissions: 600, untracked)
         SUTAWANE_EDUCATION/       -> Django project configuration (settings, wsgi, urls)
         apps/
             MyApp/                -> Core ERP application (models, views, templates, static)
                 management/
                     commands/
                         generate_stress_data.py -> High-speed 1 Lakh records generator
-        staticfiles/              -> Compressed production static files (WhiteNoise)
+        staticfiles/              -> Compressed production static files (WhiteNoise, untracked)
         whatsapp_bridge/          -> Local Node.js WhatsApp Web Gateway service
             server.js             -> Express + Puppeteer + whatsapp-web.js server
             package.json
-            .wwebjs_auth/         -> Persistent WhatsApp Web session authentication
-            .wwebjs_cache/        -> Browser session cache
-    media/                        -> Production student photos & uploaded receipts (Outside Git)
-    logs/                         -> Application and access logs
-    backups/                      -> Database and media backups
+            .wwebjs_auth/         -> Persistent WhatsApp Web session authentication (untracked)
+            .wwebjs_cache/        -> Browser session cache (untracked)
+    media/                        -> Production student photos, logos & attachments (Outside Git)
+    backup_zip/                   -> Database and media backup archives (Outside Git)
+    logs/                         -> Application and access logs (Outside Git)
 ```
 
 ---
@@ -72,20 +71,24 @@ sudo adduser --gecos "" sutawane
 sudo usermod -aG sudo sutawane
 sudo usermod -aG www-data sutawane
 
-# Directory layout
+# Directory layout (external runtime directories live outside git repo)
 sudo mkdir -p /home/sutawane/sutawane_classes
 sudo mkdir -p /home/sutawane/media
+sudo mkdir -p /home/sutawane/backup_zip
 sudo mkdir -p /home/sutawane/logs
-sudo mkdir -p /home/sutawane/backups
 
-# Strict permission hierarchy
+# Install PostgreSQL client utilities so pg_dump / pg_restore backups work from UI
+sudo apt-get install -y postgresql-client
+
+# Strict permission hierarchy (2775 setgid keeps new upload folders readable by www-data/Nginx)
 sudo chown -R sutawane:sutawane /home/sutawane
 sudo chown -R sutawane:www-data /home/sutawane/media
 sudo chmod 755 /home/sutawane
 sudo chmod 755 /home/sutawane/sutawane_classes
-sudo chmod -R 775 /home/sutawane/media
+sudo find /home/sutawane/media -type d -exec chmod 2775 {} +
+sudo find /home/sutawane/media -type f -exec chmod 664 {} +
 sudo chmod -R 750 /home/sutawane/logs
-sudo chmod -R 750 /home/sutawane/backups
+sudo chmod -R 750 /home/sutawane/backup_zip
 ```
 
 ### Switching to `sutawane` User:
@@ -131,7 +134,7 @@ DB_SSLMODE=prefer
 DJANGO_MEDIA_ROOT=/home/sutawane/media
 DJANGO_BACKUPS_DIR=/home/sutawane/backup_zip
 DJANGO_LOGS_DIR=/home/sutawane/logs
-DJANGO_CACHE_BACKEND=filebased
+DJANGO_CACHE_BACKEND=database
 
 PORT=8000
 ```
@@ -226,9 +229,9 @@ server {
         add_header Cache-Control "public, no-transform";
     }
 
-    # Media Uploads (Student Photos, Receipts)
+    # Media Uploads (Student Photos, Logos, Receipts - External Production Dir)
     location /media/ {
-        alias /home/sutawane/sutawane_classes/media/;
+        alias /home/sutawane/media/;
         expires 30d;
         add_header Cache-Control "public, no-transform";
     }
@@ -322,18 +325,27 @@ The WhatsApp Gateway runs locally on Port `3000` without third-party cloud API c
 
 ### Standard Code Update Routine (As `sutawane`):
 
+Recommended one-command safe update script (backs up any legacy in-repo files automatically and never runs `git clean`):
+```bash
+cd /home/sutawane/sutawane_classes
+chmod +x deploy_production.sh
+./deploy_production.sh
+```
+
+Or run the equivalent manual steps:
 ```bash
 cd /home/sutawane/sutawane_classes
 source venv/bin/activate
 
-# 1. Fetch latest commits
-git pull origin main
+# 1. Fetch latest code ONLY (never run git clean -fd/-fdx on production)
+git pull --ff-only origin main
 
 # 2. Update Python packages (if requirements changed)
 pip install -r requirements.txt
 
-# 3. Apply database migrations
-python manage.py migrate
+# 3. Apply database migrations & ensure PostgreSQL cache table exists (never run makemigrations on server)
+python manage.py migrate --noinput
+python manage.py createcachetable --database default || true
 
 # 4. Compile static files for WhiteNoise
 python manage.py collectstatic --noinput
@@ -358,10 +370,10 @@ sudo tail -f /var/log/nginx/error.log
 ### Manual Backup (Database + Media):
 ```bash
 # Backup PostgreSQL DB with timestamp
-PGPASSWORD='<STRONG_DB_PASSWORD>' pg_dump -h 127.0.0.1 -U sutawane_user -F c -f /home/sutawane/backups/sutawane_db_$(date +%Y%m%d_%H%M%S).dump sutawane_db
+PGPASSWORD='<STRONG_DB_PASSWORD>' pg_dump -h 127.0.0.1 -U sutawane_user -F c -f /home/sutawane/backup_zip/sutawane_db_$(date +%Y%m%d_%H%M%S).dump sutawane_db
 
 # Backup student media files
-tar -czf /home/sutawane/backups/media_$(date +%Y%m%d_%H%M%S).tar.gz /home/sutawane/media
+tar -czf /home/sutawane/backup_zip/media_$(date +%Y%m%d_%H%M%S).tar.gz /home/sutawane/media
 ```
 
 ---

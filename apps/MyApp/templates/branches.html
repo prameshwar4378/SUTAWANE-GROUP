@@ -88,7 +88,7 @@
               <div class="flex items-center gap-3">
                 <div class="w-10 h-10 rounded-lg bg-muted border flex items-center justify-center overflow-hidden shrink-0 shadow-2xs">
                   {% if b.logo_url %}
-                    <img src="{{ b.logo_url }}" alt="{{ b.name }}" class="w-full h-full object-contain">
+                    <img src="{% url 'branch_logo_asset' b.id %}?v={{ b.logo_url|urlencode }}" alt="{{ b.name }}" class="w-full h-full object-contain" onerror="this.onerror=null; this.src='/static/images/logo-master.png';">
                   {% else %}
                     <i data-lucide="building-2" class="w-5 h-5 text-muted-foreground"></i>
                   {% endif %}
@@ -319,7 +319,7 @@
             </div>
           </div>
         </div>
-        <p class="text-[10px] text-muted-foreground">If provided, this logo prints on receipts and appears in the sidebar for this branch.</p>
+        <p class="text-[10px] text-muted-foreground">If provided, this logo prints on fee receipts and branch reports for this branch.</p>
       </div>
 
       <div class="flex justify-end gap-2 pt-3 border-t">
@@ -374,10 +374,14 @@
     document.getElementById('branch-address-input').value = address || '';
     const removeLogoBox = document.getElementById('branch-remove-logo-container');
     const previewBox = document.getElementById('branch-logo-preview-box');
-    const isSafeUrl = typeof logoUrl === 'string' && (logoUrl.startsWith('/media/') || logoUrl.startsWith('/static/'));
+    const isSafeUrl = typeof logoUrl === 'string' && (logoUrl.startsWith('/media/') || logoUrl.startsWith('/api/uploads/') || logoUrl.startsWith('/static/') || logoUrl.startsWith('/branch-logo/'));
     if (isSafeUrl) {
       const img = document.createElement('img');
-      img.src = logoUrl;
+      if (logoUrl.startsWith('/media/') || logoUrl.startsWith('/api/uploads/')) {
+        img.src = '/branch-logo/' + encodeURIComponent(id) + '/?v=' + encodeURIComponent(logoUrl);
+      } else {
+        img.src = logoUrl;
+      }
       img.className = 'w-full h-full object-contain';
       previewBox.replaceChildren(img);
       if (removeLogoBox) removeLogoBox.classList.remove('hidden');

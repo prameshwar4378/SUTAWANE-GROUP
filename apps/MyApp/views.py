@@ -50,6 +50,9 @@ from .context_processors import (
     get_cached_settings_dict,
     get_branch_branding,
     sanitize_settings_for_context,
+    resolve_media_disk_path,
+    resolve_master_logo_context,
+    get_logo_mime_type,
 )
 from .middleware import compute_session_user_fingerprint
 from .whatsapp import (
@@ -9626,8 +9629,12 @@ def settings_manage_view(request):
     developers_count = all_users.filter(role='DEVELOPER').count()
     today_display = timezone.localtime().strftime('%A, %d %B %Y')
 
+    master_logo_ctx = resolve_master_logo_context(settings_dict.get('logo_url', ''))
     context = {
         'settings': settings_dict,
+        'settings_logo_preview_url': master_logo_ctx['software_logo_url'] if master_logo_ctx['exists_on_disk'] else '',
+        'settings_logo_exists': master_logo_ctx['exists_on_disk'],
+        'settings_logo_missing': master_logo_ctx['is_missing'],
         'receipt_counters': receipt_counters,
         'health_logs': health_logs,
         'total_notifications': total_notifications,
@@ -9718,9 +9725,11 @@ def api_settings_logo_view(request):
             return JsonResponse({'error': 'Logo file size must not exceed 5 MB'}, status=400)
         try:
             logo_url = save_master_logo(logo_file)
+            logo_ctx = resolve_master_logo_context(logo_url)
             return JsonResponse({
                 'success': True,
                 'logoUrl': logo_url,
+                'previewUrl': logo_ctx['software_logo_url'],
                 'message': 'Class / Institute logo updated successfully',
             })
         except ValueError as ve:
@@ -9738,6 +9747,51 @@ def api_settings_logo_view(request):
             return JsonResponse({'error': 'Failed to delete logo', 'details': str(e)}, status=500)
 
     return JsonResponse({'error': 'Method not allowed'}, status=405)
+
+
+def _serve_logo_asset_file(disk_path, fallback_filename='logo-master.png'):
+    """Serves a validated logo file directly from disk with safe static fallback."""
+    target_path = disk_path if (disk_path and os.path.isfile(disk_path)) else os.path.join(
+        str(settings.BASE_DIR), 'apps', 'MyApp', 'static', 'images', fallback_filename
+    )
+    if not os.path.isfile(target_path):
+        target_path = os.path.join(str(settings.BASE_DIR), 'apps', 'MyApp', 'static', 'images', 'favicon.png')
+    if not os.path.isfile(target_path):
+        return HttpResponse(status=404)
+    with open(target_path, 'rb') as fp:
+        payload = fp.read()
+    resp = HttpResponse(payload, content_type=get_logo_mime_type(target_path))
+    resp['Cache-Control'] = 'public, max-age=86400'
+    resp['X-Content-Type-Options'] = 'nosniff'
+    return resp
+
+
+@require_GET
+def institute_logo_asset_view(request):
+    """Serves the uploaded central Settings logo from MEDIA_ROOT (with static fallback)."""
+    kind = (request.GET.get('kind') or '').strip().lower()
+    fallback_name = 'favicon.png' if kind == 'favicon' else 'logo-master.png'
+    try:
+        raw_logo_url = get_cached_settings_dict().get('logo_url', '')
+        disk_path = resolve_media_disk_path(raw_logo_url)
+    except Exception:
+        disk_path = None
+    return _serve_logo_asset_file(disk_path, fallback_filename=fallback_name)
+
+
+@require_GET
+def branch_logo_asset_view(request, branch_id):
+    """Serves a dedicated Branch billing logo from MEDIA_ROOT, falling back to master logo."""
+    disk_path = None
+    try:
+        branch = Branch.objects.filter(id=branch_id).first()
+        if branch and branch.logo_url:
+            disk_path = resolve_media_disk_path(branch.logo_url)
+    except Exception:
+        disk_path = None
+    if disk_path:
+        return _serve_logo_asset_file(disk_path, fallback_filename='logo-master.png')
+    return institute_logo_asset_view(request)
 
 
 def api_whatsapp_status_view(request):
@@ -11624,6 +11678,15 @@ def custom_500_handler(request):
         error_message = "An unexpected server error occurred. Please try again or contact developer support."
         error_details = ""
 
+    fav_url = '/static/images/favicon.png'
+    fav_mime = 'image/png'
+    try:
+        logo_ctx = resolve_master_logo_context(get_cached_settings_dict().get('logo_url', ''))
+        fav_url = logo_ctx['software_favicon_url']
+        fav_mime = logo_ctx['software_favicon_mime']
+    except Exception:
+        pass
+
     context = {
         'error_type': error_type,
         'error_message': error_message,
@@ -11631,6 +11694,8 @@ def custom_500_handler(request):
         'error_hint': hint,
         'can_see_debug': can_see_debug,
         'request_path': getattr(request, 'path', ''),
+        'software_favicon_url': fav_url,
+        'software_favicon_mime': fav_mime,
     }
 
     try:

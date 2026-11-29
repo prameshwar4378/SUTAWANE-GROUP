@@ -1,0 +1,15 @@
+# Ensure consistent line endings between Windows dev and Linux production VPS
+* text=auto
+
+# Unix shell scripts and container/Python files must always stay LF
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+
+# Windows batch scripts stay CRLF
+*.bat text eol=crlf

@@ -5,7 +5,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Portal Sign In · {{ institute_name|default:"Sutawane Classes Vaijapur" }}</title>
-  <link rel="icon" type="image/png" href="{% static 'images/favicon.png' %}">
+  <link rel="icon" type="{{ software_favicon_mime|default:'image/png' }}" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
+  <link rel="apple-touch-icon" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
   
   <!-- Plus Jakarta Sans Typography -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -15,7 +16,7 @@
   <!-- Modern Light Portal Stylesheet with Cache Busting -->
   <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}?v=2.2">
   <script src="{% static 'js/lucide.min.js' %}"></script>
-  <script src="{% static 'js/app.js' %}?v=1.7" defer></script>
+  <script src="{% static 'js/app.js' %}?v=1.9" defer></script>
   <style>
     .btn-loading {
       position: relative !important;
@@ -291,7 +292,7 @@
         <div class="next-auth-header">
           <div class="next-logo-wrapper">
             {% if active_logo_url %}
-              <img src="{{ active_logo_url }}" alt="Logo" class="next-logo-img">
+              <img src="{{ active_logo_url }}" alt="Logo" class="next-logo-img" onerror="this.onerror=null; this.src='/static/images/logo-master.png';">
             {% else %}
               <div class="next-logo-fallback">SG</div>
             {% endif %}

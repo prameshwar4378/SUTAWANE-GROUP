@@ -1426,3 +1426,189 @@ class Phase5ReportsExportsUITests(TestCase):
             if ws_st.cell(row=r, column=2).value
         }
         self.assertGreaterEqual(len(exported_codes), 28)
+
+
+class LogoBrandingAssetsTests(TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone as dt_timezone
+        from django.core.cache import cache
+        from .auth_utils import hash_password
+        from .models import AcademicSession, Branch, Student, StudentAdmission, SystemSetting, User
+
+        cache.clear()
+        self.branch = Branch.objects.create(
+            name='Branch Branding',
+            class_name='Sutawane Branch Center',
+            code='BRB',
+            address='Branch Street 12',
+            phone='9111111111',
+            is_active=True,
+        )
+        self.branch_no_logo = Branch.objects.create(name='Plain Branch', code='BRP', is_active=True)
+        self.session = AcademicSession.objects.create(
+            name='2026-27',
+            start_date=datetime(2026, 4, 1, tzinfo=dt_timezone.utc),
+            end_date=datetime(2027, 3, 31, tzinfo=dt_timezone.utc),
+            is_current=True,
+            isActive=True,
+        )
+        pw_hash, salt = hash_password('Pass@1234')
+        self.owner = User.objects.create(
+            username='brandowner',
+            name='Brand Owner',
+            password=pw_hash,
+            salt=salt,
+            role='CLASS_OWNER',
+            is_active=True,
+        )
+        self.student = Student.objects.create(
+            student_code='ST-LOG-1',
+            full_name='Logo Student',
+            parent_phone='9800000999',
+        )
+        self.adm = StudentAdmission.objects.create(
+            student=self.student,
+            branch=self.branch,
+            session=self.session,
+            roll_number='BRB-1',
+            standard='12th Science',
+            is_active=True,
+        )
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+        SystemSetting.objects.update_or_create(key='license_expiry_date', defaults={'value': '2030-01-01'})
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    @staticmethod
+    def _make_png_bytes(color):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        img = Image.new('RGB', (32, 32), color=color)
+        img.save(buf, format='PNG')
+        return buf.getvalue()
+
+    def _login_session(self, user, branch_id='ALL'):
+        session = self.client.session
+        session['user_id'] = str(user.id)
+        session['selected_branch_id'] = branch_id
+        session.save()
+
+    def test_settings_logo_drives_software_icons_while_branch_logo_stays_on_billing(self):
+        import tempfile
+        from decimal import Decimal
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from .models import Payment, SystemSetting
+
+        master_png = self._make_png_bytes((220, 38, 38))
+        branch_png = self._make_png_bytes((37, 99, 235))
+
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                self._login_session(self.owner, branch_id=str(self.branch.id))
+
+                # 1. Upload Settings Official Logo
+                upload = SimpleUploadedFile('master.png', master_png, content_type='image/png')
+                res_up = self.client.post('/settings/', {
+                    'action': 'upload_logo',
+                    'active_tab': 'profile',
+                    'logo': upload,
+                })
+                self.assertEqual(res_up.status_code, 302)
+
+                # 2. Upload separate dedicated Branch Logo on Branch page
+                b_upload = SimpleUploadedFile('branch.png', branch_png, content_type='image/png')
+                res_br = self.client.post('/branches/', {
+                    'action': 'update',
+                    'branch_id': str(self.branch.id),
+                    'name': self.branch.name,
+                    'class_name': self.branch.class_name,
+                    'code': self.branch.code,
+                    'address': self.branch.address,
+                    'phone': self.branch.phone,
+                    'logo': b_upload,
+                })
+                self.assertEqual(res_br.status_code, 302)
+                self.branch.refresh_from_db()
+                self.assertTrue(self.branch.logo_url.startswith('/media/photos/'))
+
+                # 3. Settings preview uses /institute-logo/?v=... (never raw broken /media/)
+                settings_page = self.client.get('/settings/')
+                self.assertEqual(settings_page.status_code, 200)
+                self.assertTrue(settings_page.context['settings_logo_exists'])
+                preview_url = settings_page.context['settings_logo_preview_url']
+                self.assertTrue(preview_url.startswith('/institute-logo/?v='))
+                self.assertContains(settings_page, preview_url)
+
+                # 4. Selected branch with its own logo does NOT override sidebar/software logo or favicon
+                dash = self.client.get('/app/')
+                self.assertEqual(dash.status_code, 200)
+                self.assertEqual(dash.context['active_logo_url'], preview_url)
+                self.assertEqual(dash.context['software_logo_url'], preview_url)
+                self.assertIn('/institute-logo/?kind=favicon&amp;v=', dash.content.decode('utf-8'))
+
+                # 5. Public pages & login page also use Settings logo & favicon (including footer/drawer)
+                pub = self.client.get('/')
+                self.assertEqual(pub.status_code, 200)
+                self.assertIn(preview_url, pub.content.decode('utf-8'))
+                from django.test import Client
+                anon_client = Client()
+                login_pg = anon_client.get('/login/')
+                self.assertEqual(login_pg.status_code, 200)
+                self.assertEqual(login_pg.context['active_logo_url'], preview_url)
+                self.assertIn('/institute-logo/?kind=favicon&amp;v=', login_pg.content.decode('utf-8'))
+
+                # 6. /institute-logo/ returns HTTP 200 with uploaded PNG even when license is locked
+                SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'false'})
+                asset_resp = self.client.get(preview_url)
+                self.assertEqual(asset_resp.status_code, 200)
+                self.assertEqual(asset_resp['Content-Type'], 'image/png')
+                self.assertTrue(asset_resp.content.startswith(b'\x89PNG'))
+                SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+
+                # 7. Receipt billing keeps Branch logo & branch details on fee receipts
+                pay = Payment.objects.create(
+                    student=self.student,
+                    branch=self.branch,
+                    admission=self.adm,
+                    session=self.session,
+                    receipt_number='BRB-REC-1',
+                    total_amount=Decimal('2500.00'),
+                    payment_mode='CASH',
+                    received_by=self.owner,
+                    created_by=self.owner,
+                )
+                rec_print = self.client.get(f'/fees/receipts/{pay.id}/print/')
+                self.assertEqual(rec_print.status_code, 200)
+                rec_html = rec_print.content.decode('utf-8')
+                self.assertIn(f'/branch-logo/{self.branch.id}/', rec_html)
+                self.assertIn('SUTAWANE BRANCH CENTER', rec_html)
+
+                b_asset = self.client.get(f'/branch-logo/{self.branch.id}/')
+                self.assertEqual(b_asset.status_code, 200)
+                self.assertTrue(b_asset.content.startswith(b'\x89PNG'))
+
+                # Plain branch without custom logo falls back cleanly
+                plain_asset = self.client.get(f'/branch-logo/{self.branch_no_logo.id}/')
+                self.assertEqual(plain_asset.status_code, 200)
+
+                # 8. Missing file on disk surfaces clean missing state in Settings instead of broken img
+                SystemSetting.objects.update_or_create(
+                    key='logo_url',
+                    defaults={'value': '/media/photos/deleted-missing.png'},
+                )
+                missing_pg = self.client.get('/settings/')
+                self.assertEqual(missing_pg.status_code, 200)
+                self.assertTrue(missing_pg.context['settings_logo_missing'])
+                self.assertContains(missing_pg, 'File Missing')
+                self.assertEqual(missing_pg.context['active_logo_url'], '/static/images/logo-master.png')
+
+                # 9. Remove logo reverts cleanly to static fallbacks and still returns 200 on /institute-logo/
+                self.client.post('/settings/', {'action': 'remove_logo', 'active_tab': 'profile'})
+                after_rm = self.client.get('/settings/')
+                self.assertFalse(after_rm.context['settings_logo_exists'])
+                self.assertEqual(after_rm.context['software_favicon_url'], '/static/images/favicon.png')
+                self.assertEqual(self.client.get('/institute-logo/').status_code, 200)

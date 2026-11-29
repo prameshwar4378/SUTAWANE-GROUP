@@ -5,7 +5,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{% block title %}{{ institute_name|default:"Sutawane Classes" }} Management Software{% endblock %}</title>
-  <link rel="icon" type="image/png" href="{% static 'images/favicon.png' %}">
+  <link rel="icon" type="{{ software_favicon_mime|default:'image/png' }}" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
+  <link rel="apple-touch-icon" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
   
   <!-- Typography: Plus Jakarta Sans & Inter (Non-blocking with font-display: swap) -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -17,9 +18,9 @@
   </noscript>
 
   <!-- Compiled Tailwind CSS & Design Tokens -->
-  <link rel="stylesheet" href="{% static 'css/app.css' %}?v=1.4">
+  <link rel="stylesheet" href="{% static 'css/app.css' %}?v=1.5">
   <link rel="stylesheet" href="{% static 'css/print.css' %}?v=1.4">
-  <link rel="stylesheet" href="{% static 'css/searchable-select.css' %}?v=1.2">
+  <link rel="stylesheet" href="{% static 'css/searchable-select.css' %}?v=1.3">
 
   <style>
     /* Explicitly map Indian Rupee symbol U+20B9 across the entire application to Inter with font-display: swap */
@@ -339,8 +340,8 @@
   <!-- Core Framework Scripts (Deferred for non-blocking instant page paint) -->
   <script src="{% static 'js/lucide.min.js' %}" defer></script>
   <script src="{% static 'js/htmx.min.js' %}" defer></script>
-  <script src="{% static 'js/searchable-select.js' %}?v=1.1" defer></script>
-  <script src="{% static 'js/app.js' %}?v=1.8" defer></script>
+  <script src="{% static 'js/searchable-select.js' %}?v=1.2" defer></script>
+  <script src="{% static 'js/app.js' %}?v=1.9" defer></script>
   
   {% block extra_head %}{% endblock %}
 </head>

@@ -5,7 +5,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Software Subscription Expired | {{ institute_name|default:"Sutawane Classes" }}</title>
-  <link rel="icon" type="image/png" href="{% static 'images/favicon.png' %}">
+  <link rel="icon" type="{{ software_favicon_mime|default:'image/png' }}" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
+  <link rel="apple-touch-icon" href="{{ software_favicon_url|default:'/static/images/favicon.png' }}">
   <link rel="stylesheet" href="{% static 'css/app.css' %}">
   <script src="{% static 'js/lucide.min.js' %}"></script>
   <script src="{% static 'js/app.js' %}" defer></script>

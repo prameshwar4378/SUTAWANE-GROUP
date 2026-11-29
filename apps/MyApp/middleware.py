@@ -37,6 +37,8 @@ EXEMPT_PREFIXES = (
     '/logout/',
     '/static/',
     '/media/',
+    '/institute-logo/',
+    '/branch-logo/',
     '/api/developer/',
 )
 
