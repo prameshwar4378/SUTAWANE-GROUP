@@ -14,9 +14,9 @@
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
 
   <!-- Modern Light Portal Stylesheet with Cache Busting -->
-  <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}?v=2.3">
+  <link rel="stylesheet" href="{% static 'css/modern_portal.css' %}?v=2.4">
   <script src="{% static 'js/lucide.min.js' %}"></script>
-  <script src="{% static 'js/captcha.js' %}?v=1.0" defer></script>
+  <script src="{% static 'js/captcha.js' %}?v=1.1" defer></script>
   <script src="{% static 'js/app.js' %}?v=1.9" defer></script>
   <style>
     .btn-loading {
@@ -630,6 +630,18 @@
         captchaPayload = window.SutawaneCaptcha.getPayload('devOtpCaptcha');
         if (!captchaPayload.valid) {
           showDevFeedback(captchaPayload.error || 'Please solve the security puzzle before requesting OTP.', 'error');
+          return;
+        }
+      } else {
+        const tokEl = document.getElementById('devOtpCaptcha_token');
+        const ansEl = document.getElementById('devOtpCaptcha_answer');
+        const hpEl = document.getElementById('devOtpCaptcha_hp');
+        captchaPayload.captcha_token = tokEl ? tokEl.value.trim() : '';
+        captchaPayload.captcha_answer = ansEl ? ansEl.value.trim() : '';
+        captchaPayload.website_hp = hpEl ? hpEl.value : '';
+        if (!captchaPayload.captcha_token || !captchaPayload.captcha_answer) {
+          showDevFeedback('Please solve the math security check before requesting OTP.', 'error');
+          if (ansEl) ansEl.focus();
           return;
         }
       }
