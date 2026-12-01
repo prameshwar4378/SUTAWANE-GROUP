@@ -9,13 +9,20 @@ from pathlib import Path
 import dotenv
 from django.core.exceptions import ImproperlyConfigured
 
+# Load .env and optional .env.production BEFORE importing base settings so
+# base.py picks up production overrides (e.g. EMAIL_HOST_PASSWORD, EMAIL_HOST_USER).
+_PROD_BASE_DIR = Path(__file__).resolve().parent.parent.parent
+dotenv.load_dotenv(_PROD_BASE_DIR / '.env')
+_prod_env_file = _PROD_BASE_DIR / '.env.production'
+if _prod_env_file.exists():
+    dotenv.load_dotenv(_prod_env_file, override=True)
+
 from .base import *  # noqa: F401, F403
 from .base import BASE_DIR, build_caches, build_logging, ensure_storage_directories, env_bool, parse_csv_env
 
-# Allow an optional dedicated .env.production to override .env in production
-_prod_env_file = BASE_DIR / '.env.production'
-if _prod_env_file.exists():
-    dotenv.load_dotenv(_prod_env_file, override=True)
+# Strip accidental surrounding quotes/whitespace from SMTP password if copied into .env
+EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', EMAIL_HOST_USER).strip()
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', EMAIL_HOST_PASSWORD).strip()
 
 ENVIRONMENT = 'production'
 

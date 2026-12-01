@@ -188,6 +188,19 @@ def generate_and_send_developer_otp(email: str) -> tuple[bool, str, str]:
     _save_otp_entry(clean_email, entry)
 
     # Deliver the code through configured trusted Gmail SMTP transport
+    email_backend = str(getattr(settings, 'EMAIL_BACKEND', '') or '')
+    smtp_password = str(getattr(settings, 'EMAIL_HOST_PASSWORD', '') or '').strip()
+    if 'smtp' in email_backend.lower() and (
+        not smtp_password or smtp_password == 'replace-with-your-gmail-app-password'
+    ):
+        _clear_otp_entry(clean_email)
+        return (
+            False,
+            "",
+            "Email SMTP password (EMAIL_HOST_PASSWORD) is not configured on this server. "
+            "Please set a valid Gmail App Password for EMAIL_HOST_PASSWORD in your production .env / .env.production file and restart the server.",
+        )
+
     try:
         subject = f"🔐 Developer Login OTP: {code} (Sutawane Classes)"
         text_message = (
