@@ -362,6 +362,10 @@
     if (container) container.innerHTML = '';
     const container2 = document.getElementById('receiptModalContainer');
     if (container2) container2.innerHTML = '';
+    if (window.__reloadProfileOnModalClose) {
+      window.__reloadProfileOnModalClose = false;
+      window.location.reload();
+    }
   }
 
   // Switch View Mode (A4 Dual, Student Slip, Office Slip, Thermal POS)

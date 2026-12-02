@@ -292,9 +292,9 @@ select.searchable-select-hidden {
 
 .searchable-select-option-text {
   flex: 1 1 0%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.35;
 }
 
 .searchable-select-option-text mark {

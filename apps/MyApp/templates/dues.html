@@ -4,29 +4,301 @@
 {% block title %}Student Fee Dues Register — Sutawane Classes{% endblock %}
 
 {% block content %}
+<style>
+  .dues-page-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 1rem 1.25rem;
+    border-radius: 1rem;
+    border: 1px solid hsl(var(--border));
+    background: linear-gradient(135deg, hsl(var(--card)) 0%, #f8fafc 100%);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .dues-header-brand {
+    display: flex;
+    align-items: center;
+    gap: 0.875rem;
+    min-width: 0;
+  }
+  .dues-header-icon {
+    width: 2.875rem;
+    height: 2.875rem;
+    border-radius: 0.875rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    background: linear-gradient(135deg, #fff1f2 0%, #ffe4e6 100%);
+    border: 1px solid #fecdd3;
+    color: #e11d48;
+    box-shadow: 0 4px 10px -2px rgba(225, 29, 72, 0.14);
+  }
+  .dues-collect-hero-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    height: 2.5rem;
+    padding: 0 1.125rem;
+    border-radius: 0.625rem;
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #ffffff;
+    background: linear-gradient(135deg, #059669 0%, #047857 100%);
+    box-shadow: 0 6px 14px -3px rgba(5, 150, 105, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+    transition: transform 0.15s ease, box-shadow 0.15s ease, filter 0.15s ease;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .dues-collect-hero-btn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 10px 18px -4px rgba(5, 150, 105, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    filter: brightness(1.03);
+  }
+
+  .dues-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1rem;
+  }
+  @media (max-width: 1024px) {
+    .dues-kpi-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 640px) {
+    .dues-kpi-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .dues-kpi-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 1.125rem 1.25rem 1rem;
+    border-radius: 1rem;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    overflow: hidden;
+    text-decoration: none;
+    cursor: pointer;
+    box-shadow: 0 2px 6px -1px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
+    transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease, border-color 0.18s ease;
+  }
+  .dues-kpi-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3.5px;
+    border-radius: 1rem 1rem 0 0;
+    opacity: 0.88;
+    transition: height 0.18s ease, opacity 0.18s ease;
+  }
+  .dues-kpi-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 12px 24px -8px rgba(15, 23, 42, 0.12), 0 4px 8px -2px rgba(15, 23, 42, 0.06);
+  }
+  .dues-kpi-card:hover::before {
+    opacity: 1;
+  }
+  .dues-kpi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+  .dues-kpi-label {
+    font-size: 0.6875rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+  }
+  .dues-kpi-active-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+    display: inline-block;
+  }
+  .dues-kpi-icon-box {
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 0.625rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: transform 0.18s ease;
+  }
+  .dues-kpi-card:hover .dues-kpi-icon-box {
+    transform: scale(1.06);
+  }
+  .dues-kpi-value {
+    font-size: 1.625rem;
+    line-height: 1.15;
+    font-weight: 900;
+    letter-spacing: -0.025em;
+    font-variant-numeric: tabular-nums;
+    margin-top: 0.625rem;
+  }
+  .dues-kpi-footer {
+    margin-top: 0.625rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+    font-size: 0.6875rem;
+    color: #64748b;
+    font-weight: 500;
+  }
+  .dues-kpi-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.125rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 0.65rem;
+    font-weight: 700;
+    line-height: 1.3;
+  }
+
+  /* 1. Overdue Card (Rose) */
+  .dues-kpi-card.is-overdue {
+    border-color: #fecdd3;
+    background: linear-gradient(155deg, #ffffff 45%, #fff1f2 100%);
+  }
+  .dues-kpi-card.is-overdue::before {
+    background: linear-gradient(90deg, #e11d48 0%, #fb7185 100%);
+  }
+  .dues-kpi-card.is-overdue:hover {
+    border-color: #fda4af;
+    box-shadow: 0 12px 24px -8px rgba(225, 29, 72, 0.18);
+  }
+  .dues-kpi-card.is-overdue.is-active {
+    border-color: #e11d48;
+    box-shadow: 0 0 0 3px rgba(225, 29, 72, 0.14), 0 10px 22px -6px rgba(225, 29, 72, 0.22);
+  }
+  .dues-kpi-card.is-overdue .dues-kpi-label { color: #be123c; }
+  .dues-kpi-card.is-overdue .dues-kpi-active-dot { background-color: #e11d48; }
+  .dues-kpi-card.is-overdue .dues-kpi-icon-box { background-color: #ffe4e6; color: #be123c; border: 1px solid #fecdd3; }
+  .dues-kpi-card.is-overdue .dues-kpi-value { color: #be123c; }
+  .dues-kpi-card.is-overdue .dues-kpi-pill { background-color: #ffe4e6; color: #be123c; }
+
+  /* 2. Due Today Card (Amber) */
+  .dues-kpi-card.is-due {
+    border-color: #fde68a;
+    background: linear-gradient(155deg, #ffffff 45%, #fffbeb 100%);
+  }
+  .dues-kpi-card.is-due::before {
+    background: linear-gradient(90deg, #d97706 0%, #fbbf24 100%);
+  }
+  .dues-kpi-card.is-due:hover {
+    border-color: #fcd34d;
+    box-shadow: 0 12px 24px -8px rgba(217, 119, 6, 0.18);
+  }
+  .dues-kpi-card.is-due.is-active {
+    border-color: #d97706;
+    box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.14), 0 10px 22px -6px rgba(217, 119, 6, 0.22);
+  }
+  .dues-kpi-card.is-due .dues-kpi-label { color: #b45309; }
+  .dues-kpi-card.is-due .dues-kpi-active-dot { background-color: #d97706; }
+  .dues-kpi-card.is-due .dues-kpi-icon-box { background-color: #fef3c7; color: #b45309; border: 1px solid #fde68a; }
+  .dues-kpi-card.is-due .dues-kpi-value { color: #b45309; }
+  .dues-kpi-card.is-due .dues-kpi-pill { background-color: #fef3c7; color: #92400e; }
+
+  /* 3. Partially Settled Card (Blue) */
+  .dues-kpi-card.is-partial {
+    border-color: #bfdbfe;
+    background: linear-gradient(155deg, #ffffff 45%, #eff6ff 100%);
+  }
+  .dues-kpi-card.is-partial::before {
+    background: linear-gradient(90deg, #2563eb 0%, #60a5fa 100%);
+  }
+  .dues-kpi-card.is-partial:hover {
+    border-color: #93c5fd;
+    box-shadow: 0 12px 24px -8px rgba(37, 99, 235, 0.18);
+  }
+  .dues-kpi-card.is-partial.is-active {
+    border-color: #2563eb;
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14), 0 10px 22px -6px rgba(37, 99, 235, 0.22);
+  }
+  .dues-kpi-card.is-partial .dues-kpi-label { color: #1d4ed8; }
+  .dues-kpi-card.is-partial .dues-kpi-active-dot { background-color: #2563eb; }
+  .dues-kpi-card.is-partial .dues-kpi-icon-box { background-color: #dbeafe; color: #1d4ed8; border: 1px solid #bfdbfe; }
+  .dues-kpi-card.is-partial .dues-kpi-value { color: #1d4ed8; }
+  .dues-kpi-card.is-partial .dues-kpi-pill { background-color: #dbeafe; color: #1e40af; }
+
+  /* 4. Total Outstanding Card (Executive Navy / Indigo) */
+  .dues-kpi-card.is-total {
+    border-color: #cbd5e1;
+    background: linear-gradient(155deg, #ffffff 40%, #f1f5f9 100%);
+  }
+  .dues-kpi-card.is-total::before {
+    background: linear-gradient(90deg, #1e293b 0%, #28375c 55%, #3b82f6 100%);
+  }
+  .dues-kpi-card.is-total:hover {
+    border-color: #94a3b8;
+    box-shadow: 0 12px 24px -8px rgba(30, 41, 59, 0.16);
+  }
+  .dues-kpi-card.is-total.is-active {
+    border-color: #28375c;
+    box-shadow: 0 0 0 3px rgba(40, 55, 92, 0.12), 0 10px 22px -6px rgba(40, 55, 92, 0.18);
+  }
+  .dues-kpi-card.is-total .dues-kpi-label { color: #334155; }
+  .dues-kpi-card.is-total .dues-kpi-active-dot { background-color: #28375c; }
+  .dues-kpi-card.is-total .dues-kpi-icon-box { background-color: #e2e8f0; color: #28375c; border: 1px solid #cbd5e1; }
+  .dues-kpi-card.is-total .dues-kpi-value { color: #0f172a; }
+  .dues-kpi-card.is-total .dues-kpi-pill { background-color: #e2e8f0; color: #1e293b; }
+
+  .dark .dues-page-header {
+    background: linear-gradient(135deg, hsl(var(--card)) 0%, rgba(15, 23, 42, 0.85) 100%);
+  }
+  .dark .dues-kpi-card {
+    background: hsl(var(--card));
+    border-color: hsl(var(--border));
+  }
+  .dark .dues-kpi-card .dues-kpi-footer { color: hsl(var(--muted-foreground)); }
+  .dark .dues-kpi-card.is-total .dues-kpi-value { color: hsl(var(--foreground)); }
+  .dark .dues-kpi-card.is-total .dues-kpi-label { color: hsl(var(--muted-foreground)); }
+</style>
+
 <div class="space-y-6">
 
   <!-- ========================================================= -->
   <!-- PAGE HEADER & ACTION TOOLBAR                              -->
   <!-- ========================================================= -->
-  <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-black tracking-tight text-foreground flex items-center gap-2">
-        <i data-lucide="clock-alert" class="w-6 h-6 text-rose-600"></i>
-        <span>Student Fee Dues Register</span>
-      </h1>
-      <p class="text-xs sm:text-sm text-muted-foreground mt-0.5">
-        Track student fee balances, identify overdue accounts, send WhatsApp reminders, and collect pending amounts.
-      </p>
+  <div class="dues-page-header">
+    <div class="dues-header-brand">
+      <div class="dues-header-icon">
+        <i data-lucide="clock-alert" class="w-5 h-5"></i>
+      </div>
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="text-xl sm:text-2xl font-black tracking-tight text-foreground">
+            Student Fee Dues Register
+          </h1>
+          <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
+            {{ kpis.total_accounts }} Pending
+          </span>
+        </div>
+        <p class="text-xs sm:text-sm text-muted-foreground mt-0.5">
+          Track student fee balances, identify overdue accounts, send WhatsApp reminders, and collect pending amounts.
+        </p>
+      </div>
     </div>
 
     <!-- Primary Action -->
     <div class="flex items-center gap-2 flex-shrink-0">
-      <!-- Collect Fees Now Button -->
-      <a
-        href="{% url 'fee_collect' %}"
-        class="inline-flex items-center justify-center rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white h-9 px-4 gap-2 transition-colors cursor-pointer shadow-sm"
-      >
+      <a href="{% url 'fee_collect' %}" class="dues-collect-hero-btn">
         <i data-lucide="credit-card" class="w-4 h-4"></i>
         <span>Collect Fees Now</span>
       </a>
@@ -36,139 +308,190 @@
   <!-- ========================================================= -->
   <!-- 4 KPI METRIC CARDS                                        -->
   <!-- ========================================================= -->
-  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+  <div class="dues-kpi-grid">
     <!-- 1. Overdue Dues -->
     <a
-      href="?status=OVERDUE"
-      class="rounded-xl border border-rose-200 bg-rose-50/40 p-4 shadow-sm transition-all hover:shadow-md hover:border-rose-400 cursor-pointer block {% if filters.status == 'OVERDUE' %}ring-2 ring-rose-500 bg-rose-50/80 shadow-md{% endif %}"
+      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=OVERDUE"
+      class="dues-kpi-card is-overdue {% if filters.status == 'OVERDUE' %}is-active{% endif %}"
     >
-      <div class="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-rose-700">
-        <span>Overdue Dues</span>
-        <i data-lucide="alert-triangle" class="w-4 h-4 text-rose-600"></i>
+      <div class="dues-kpi-top">
+        <span class="dues-kpi-label">
+          {% if filters.status == 'OVERDUE' %}<span class="dues-kpi-active-dot"></span>{% endif %}
+          <span>Overdue Dues</span>
+        </span>
+        <span class="dues-kpi-icon-box">
+          <i data-lucide="alert-triangle" class="w-4 h-4"></i>
+        </span>
       </div>
-      <div class="text-2xl font-black text-rose-600 mt-2">
+      <div class="dues-kpi-value">
         ₹{{ kpis.total_overdue_amount|floatformat:0|intcomma }}
       </div>
-      <p class="text-[11px] text-muted-foreground mt-0.5">
-        {{ kpis.overdue_count }} accounts overdue
-      </p>
+      <div class="dues-kpi-footer">
+        <span class="dues-kpi-pill">{{ kpis.overdue_count }} accounts</span>
+        <span>Past due date</span>
+      </div>
     </a>
 
     <!-- 2. Due Today -->
     <a
-      href="?status=DUE"
-      class="rounded-xl border border-amber-200 bg-amber-50/40 p-4 shadow-sm transition-all hover:shadow-md hover:border-amber-400 cursor-pointer block {% if filters.status == 'DUE' %}ring-2 ring-amber-500 bg-amber-50/80 shadow-md{% endif %}"
+      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=DUE"
+      class="dues-kpi-card is-due {% if filters.status == 'DUE' %}is-active{% endif %}"
     >
-      <div class="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-amber-700">
-        <span>Due Today</span>
-        <i data-lucide="calendar" class="w-4 h-4 text-amber-600"></i>
+      <div class="dues-kpi-top">
+        <span class="dues-kpi-label">
+          {% if filters.status == 'DUE' %}<span class="dues-kpi-active-dot"></span>{% endif %}
+          <span>Due Today</span>
+        </span>
+        <span class="dues-kpi-icon-box">
+          <i data-lucide="calendar" class="w-4 h-4"></i>
+        </span>
       </div>
-      <div class="text-2xl font-black text-amber-600 mt-2">
+      <div class="dues-kpi-value">
         ₹{{ kpis.total_due_today_amount|floatformat:0|intcomma }}
       </div>
-      <p class="text-[11px] text-muted-foreground mt-0.5">
-        {{ kpis.due_today_count }} accounts due today
-      </p>
+      <div class="dues-kpi-footer">
+        <span class="dues-kpi-pill">{{ kpis.due_today_count }} accounts</span>
+        <span>Scheduled today</span>
+      </div>
     </a>
 
     <!-- 3. Partially Settled -->
     <a
-      href="?status=PARTIAL"
-      class="rounded-xl border border-blue-200 bg-blue-50/40 p-4 shadow-sm transition-all hover:shadow-md hover:border-blue-400 cursor-pointer block {% if filters.status == 'PARTIAL' %}ring-2 ring-blue-500 bg-blue-50/80 shadow-md{% endif %}"
+      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=PARTIAL"
+      class="dues-kpi-card is-partial {% if filters.status == 'PARTIAL' %}is-active{% endif %}"
     >
-      <div class="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-blue-700">
-        <span>Partially Settled</span>
-        <i data-lucide="trending-down" class="w-4 h-4 text-blue-600"></i>
+      <div class="dues-kpi-top">
+        <span class="dues-kpi-label">
+          {% if filters.status == 'PARTIAL' %}<span class="dues-kpi-active-dot"></span>{% endif %}
+          <span>Partially Settled</span>
+        </span>
+        <span class="dues-kpi-icon-box">
+          <i data-lucide="trending-down" class="w-4 h-4"></i>
+        </span>
       </div>
-      <div class="text-2xl font-black text-blue-600 mt-2">
+      <div class="dues-kpi-value">
         {{ kpis.partial_count }} Accounts
       </div>
-      <p class="text-[11px] text-muted-foreground mt-0.5">
-        Partial payments received
-      </p>
+      <div class="dues-kpi-footer">
+        <span class="dues-kpi-pill">In Progress</span>
+        <span>Partial payments received</span>
+      </div>
     </a>
 
     <!-- 4. Total Outstanding -->
     <a
-      href="?status=ALL"
-      class="rounded-xl border border-border bg-card p-4 shadow-sm transition-all hover:shadow-md hover:border-slate-400 cursor-pointer block {% if filters.status == 'ALL' %}ring-2 ring-slate-800 shadow-md{% endif %}"
+      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=ALL"
+      class="dues-kpi-card is-total {% if filters.status == 'ALL' %}is-active{% endif %}"
     >
-      <div class="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-muted-foreground">
-        <span>Total Outstanding</span>
-        <i data-lucide="clock-alert" class="w-4 h-4 text-slate-500"></i>
+      <div class="dues-kpi-top">
+        <span class="dues-kpi-label">
+          {% if filters.status == 'ALL' %}<span class="dues-kpi-active-dot"></span>{% endif %}
+          <span>Total Outstanding</span>
+        </span>
+        <span class="dues-kpi-icon-box">
+          <i data-lucide="wallet" class="w-4 h-4"></i>
+        </span>
       </div>
-      <div class="text-2xl font-black text-foreground mt-2">
+      <div class="dues-kpi-value">
         ₹{{ kpis.total_pending_amount|floatformat:0|intcomma }}
       </div>
-      <p class="text-[11px] text-muted-foreground mt-0.5">
-        Across {{ kpis.total_accounts }} pending accounts
-      </p>
+      <div class="dues-kpi-footer">
+        <span class="dues-kpi-pill">{{ kpis.total_accounts }} pending</span>
+        {% if kpis.extra_pending_amount > 0 %}
+        <span class="font-mono text-[10.5px]">T: ₹{{ kpis.tuition_pending_amount|floatformat:0|intcomma }} • E: ₹{{ kpis.extra_pending_amount|floatformat:0|intcomma }}</span>
+        {% else %}
+        <span>All active dues</span>
+        {% endif %}
+      </div>
     </a>
   </div>
 
   <!-- ========================================================= -->
-  <!-- QUICK STATUS FILTER TABS                                  -->
+  <!-- QUICK STATUS FILTER TABS + VIEW MODE SWITCHER             -->
   <!-- ========================================================= -->
-  <div class="flex items-center gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-fit overflow-x-auto shadow-2xs">
-    <!-- All Pending -->
-    <a
-      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=ALL"
-      class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'ALL' %}bg-slate-900 text-white border-slate-900 shadow-sm{% else %}border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/80{% endif %}"
-    >
-      <i data-lucide="clock-alert" class="w-3.5 h-3.5 {% if filters.status == 'ALL' %}text-white{% else %}text-slate-500{% endif %}"></i>
-      <span>All Pending</span>
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'ALL' %}bg-white/20 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
-        {{ kpis.total_accounts }}
-      </span>
-    </a>
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-fit overflow-x-auto shadow-2xs">
+      <!-- All Pending -->
+      <a
+        href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=ALL"
+        class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'ALL' %}bg-slate-900 text-white border-slate-900 shadow-sm{% else %}border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/80{% endif %}"
+      >
+        <i data-lucide="clock-alert" class="w-3.5 h-3.5 {% if filters.status == 'ALL' %}text-white{% else %}text-slate-500{% endif %}"></i>
+        <span>All Pending</span>
+        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'ALL' %}bg-white/20 text-white{% else %}bg-slate-200 text-slate-700{% endif %}">
+          {{ kpis.total_accounts }}
+        </span>
+      </a>
 
-    <!-- Overdue -->
-    <a
-      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=OVERDUE"
-      class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'OVERDUE' %}bg-rose-600 text-white border-rose-600 shadow-sm{% else %}border-transparent text-rose-700 hover:text-rose-800 hover:bg-rose-50{% endif %}"
-    >
-      <i data-lucide="alert-triangle" class="w-3.5 h-3.5 {% if filters.status == 'OVERDUE' %}text-white{% else %}text-rose-500{% endif %}"></i>
-      <span>Overdue</span>
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'OVERDUE' %}bg-white/25 text-white{% else %}bg-rose-100 text-rose-700{% endif %}">
-        {{ kpis.overdue_count }}
-      </span>
-    </a>
+      <!-- Overdue -->
+      <a
+        href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=OVERDUE"
+        class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'OVERDUE' %}bg-rose-600 text-white border-rose-600 shadow-sm{% else %}border-transparent text-rose-700 hover:text-rose-800 hover:bg-rose-50{% endif %}"
+      >
+        <i data-lucide="alert-triangle" class="w-3.5 h-3.5 {% if filters.status == 'OVERDUE' %}text-white{% else %}text-rose-500{% endif %}"></i>
+        <span>Overdue</span>
+        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'OVERDUE' %}bg-white/25 text-white{% else %}bg-rose-100 text-rose-700{% endif %}">
+          {{ kpis.overdue_count }}
+        </span>
+      </a>
 
-    <!-- Due Today -->
-    <a
-      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=DUE"
-      class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'DUE' %}bg-amber-600 text-white border-amber-600 shadow-sm{% else %}border-transparent text-amber-700 hover:text-amber-800 hover:bg-amber-50{% endif %}"
-    >
-      <i data-lucide="calendar" class="w-3.5 h-3.5 {% if filters.status == 'DUE' %}text-white{% else %}text-amber-500{% endif %}"></i>
-      <span>Due Today</span>
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'DUE' %}bg-white/25 text-white{% else %}bg-amber-100 text-amber-800{% endif %}">
-        {{ kpis.due_today_count }}
-      </span>
-    </a>
+      <!-- Due Today -->
+      <a
+        href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=DUE"
+        class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'DUE' %}bg-amber-600 text-white border-amber-600 shadow-sm{% else %}border-transparent text-amber-700 hover:text-amber-800 hover:bg-amber-50{% endif %}"
+      >
+        <i data-lucide="calendar" class="w-3.5 h-3.5 {% if filters.status == 'DUE' %}text-white{% else %}text-amber-500{% endif %}"></i>
+        <span>Due Today</span>
+        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'DUE' %}bg-white/25 text-white{% else %}bg-amber-100 text-amber-800{% endif %}">
+          {{ kpis.due_today_count }}
+        </span>
+      </a>
 
-    <!-- Partially Paid -->
-    <a
-      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=PARTIAL"
-      class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'PARTIAL' %}bg-blue-600 text-white border-blue-600 shadow-sm{% else %}border-transparent text-blue-700 hover:text-blue-800 hover:bg-blue-50{% endif %}"
-    >
-      <i data-lucide="trending-down" class="w-3.5 h-3.5 {% if filters.status == 'PARTIAL' %}text-white{% else %}text-blue-500{% endif %}"></i>
-      <span>Partially Paid</span>
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'PARTIAL' %}bg-white/25 text-white{% else %}bg-blue-100 text-blue-700{% endif %}">
-        {{ kpis.partial_count }}
-      </span>
-    </a>
+      <!-- Partially Paid -->
+      <a
+        href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=PARTIAL"
+        class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'PARTIAL' %}bg-blue-600 text-white border-blue-600 shadow-sm{% else %}border-transparent text-blue-700 hover:text-blue-800 hover:bg-blue-50{% endif %}"
+      >
+        <i data-lucide="trending-down" class="w-3.5 h-3.5 {% if filters.status == 'PARTIAL' %}text-white{% else %}text-blue-500{% endif %}"></i>
+        <span>Partially Paid</span>
+        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'PARTIAL' %}bg-white/25 text-white{% else %}bg-blue-100 text-blue-700{% endif %}">
+          {{ kpis.partial_count }}
+        </span>
+      </a>
 
-    <!-- Upcoming Dues -->
-    <a
-      href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=UPCOMING"
-      class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'UPCOMING' %}bg-emerald-600 text-white border-emerald-600 shadow-sm{% else %}border-transparent text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50{% endif %}"
-    >
-      <i data-lucide="calendar-days" class="w-3.5 h-3.5 {% if filters.status == 'UPCOMING' %}text-white{% else %}text-emerald-500{% endif %}"></i>
-      <span>Upcoming Dues</span>
-      <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'UPCOMING' %}bg-white/25 text-white{% else %}bg-emerald-100 text-emerald-800{% endif %}">
-        {{ kpis.upcoming_count }}
-      </span>
-    </a>
+      <!-- Upcoming Dues -->
+      <a
+        href="?{% for k, v in filters.items %}{% if k != 'status' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}status=UPCOMING"
+        class="inline-flex items-center gap-2 h-8 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer {% if filters.status == 'UPCOMING' %}bg-emerald-600 text-white border-emerald-600 shadow-sm{% else %}border-transparent text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50{% endif %}"
+      >
+        <i data-lucide="calendar-days" class="w-3.5 h-3.5 {% if filters.status == 'UPCOMING' %}text-white{% else %}text-emerald-500{% endif %}"></i>
+        <span>Upcoming Dues</span>
+        <span class="px-2 py-0.5 rounded-full text-[11px] font-bold {% if filters.status == 'UPCOMING' %}bg-white/25 text-white{% else %}bg-emerald-100 text-emerald-800{% endif %}">
+          {{ kpis.upcoming_count }}
+        </span>
+      </a>
+    </div>
+
+    <!-- View Mode Switcher: Individual Itemized vs Student-Wise Combined -->
+    <div class="flex items-center gap-1.5 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-fit shadow-2xs">
+      <span class="text-[11px] font-bold text-slate-500 px-1.5 hidden sm:inline">View:</span>
+      <a
+        href="?{% for k, v in filters.items %}{% if k != 'view_mode' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}view_mode=INDIVIDUAL"
+        class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer {% if filters.view_mode != 'COMBINED' %}bg-primary text-primary-foreground shadow-sm{% else %}text-slate-600 hover:text-slate-900 hover:bg-white/80{% endif %}"
+        title="Show each pending installment, extra charge, and prior balance separately"
+      >
+        <i data-lucide="list" class="w-3.5 h-3.5"></i>
+        <span>Individual Items</span>
+      </a>
+      <a
+        href="?{% for k, v in filters.items %}{% if k != 'view_mode' and k != 'page' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}view_mode=COMBINED"
+        class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer {% if filters.view_mode == 'COMBINED' %}bg-primary text-primary-foreground shadow-sm{% else %}text-slate-600 hover:text-slate-900 hover:bg-white/80{% endif %}"
+        title="Combine all dues per student into 1 consolidated row"
+      >
+        <i data-lucide="layers" class="w-3.5 h-3.5"></i>
+        <span>Student Combined</span>
+      </a>
+    </div>
   </div>
 
   <!-- ========================================================= -->
@@ -245,8 +568,8 @@
         </div>
       </div>
 
-      <!-- Row 2: Status, Date Presets, Custom Range -->
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2.5">
+      <!-- Row 2: Status, Fee Head, Date Presets, Actions -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-2.5">
         <!-- Due Status Filter -->
         <div class="flex items-center bg-background border border-input rounded-md px-2.5 shadow-xs">
           <select
@@ -259,6 +582,20 @@
             <option value="DUE" {% if filters.status == 'DUE' %}selected{% endif %}>Due Today Only</option>
             <option value="PARTIAL" {% if filters.status == 'PARTIAL' %}selected{% endif %}>Partially Settled</option>
             <option value="UPCOMING" {% if filters.status == 'UPCOMING' %}selected{% endif %}>Upcoming Commitments</option>
+          </select>
+        </div>
+
+        <!-- Fee Head Filter -->
+        <div class="flex items-center gap-1.5 bg-background border border-input rounded-md px-2.5 shadow-xs">
+          <i data-lucide="layers" class="w-3.5 h-3.5 text-muted-foreground flex-shrink-0"></i>
+          <select
+            name="due_head"
+            onchange="this.form.submit()"
+            class="w-full h-9 bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
+          >
+            <option value="ALL" {% if filters.due_head == 'ALL' or not filters.due_head %}selected{% endif %}>All Fee Heads (Tuition + Extra)</option>
+            <option value="TUITION" {% if filters.due_head == 'TUITION' %}selected{% endif %}>Tuition &amp; Prior Dues Only</option>
+            <option value="EXTRA" {% if filters.due_head == 'EXTRA' %}selected{% endif %}>Extra Charges &amp; Add-ons Only</option>
           </select>
         </div>
 
@@ -304,11 +641,10 @@
         </div>
       </div>
 
-      <!-- Hidden Sort and Direction -->
+      <!-- Hidden Sort, Direction, View Mode & Page Size -->
       <input type="hidden" name="sort" value="{{ filters.sort }}">
       <input type="hidden" name="direction" value="{{ filters.direction }}">
-
-      <!-- Hidden Page Size -->
+      <input type="hidden" name="view_mode" value="{{ filters.view_mode|default:'INDIVIDUAL' }}">
       <input type="hidden" name="page_size" id="hiddenDuesPageSize" value="{{ filters.page_size|default:25 }}">
 
       <!-- Optional Collapsible Custom Date Range (Only visible when Custom Date Range is selected) -->
@@ -341,11 +677,16 @@
   <!-- ========================================================= -->
   <div class="rounded-xl border border-border bg-card text-card-foreground shadow-sm overflow-hidden">
     <div class="py-3 px-4 bg-muted/20 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-      <div class="text-sm font-semibold flex items-center gap-2 text-foreground">
+      <div class="text-sm font-semibold flex flex-wrap items-center gap-2 text-foreground">
         <span>Pending Student Dues</span>
         <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-normal border border-border bg-background">
-          Showing {{ dues|length }} of {{ total_filtered_count }} entries
+          Showing {{ dues|length }} of {{ total_filtered_count }} {% if filters.view_mode == 'COMBINED' %}students{% else %}entries{% endif %}
         </span>
+        {% if filters.view_mode == 'COMBINED' %}
+        <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-indigo-500/10 text-indigo-700 border border-indigo-500/20">
+          Student-Wise Combined
+        </span>
+        {% endif %}
         <span class="hidden md:inline text-xs text-muted-foreground font-mono ml-2">
           Active Session: {% if selected_session %}{{ selected_session.name }}{% else %}Consolidated{% endif %}
         </span>
@@ -680,6 +1021,7 @@
     { id: 'standard', label: 'Class / Course', always: false },
     { id: 'branch', label: 'Branch Location', always: false },
     { id: 'session', label: 'Academic Session', always: false },
+    { id: 'feeHead', label: 'Fee Head / Details', always: false },
     { id: 'dueDate', label: 'Due Date', always: false },
     { id: 'parentPhone', label: 'Parent Mobile', always: false },
     { id: 'amountDue', label: 'Fee Amount', always: false },
@@ -690,20 +1032,21 @@
   ];
 
   function getSavedColumnConfig() {
+    const def = {};
+    DUES_COLUMNS_SPEC.forEach(c => { def[c.id] = (c.id !== 'session'); });
     const saved = localStorage.getItem('sutawane_dues_cols_v1');
     if (saved) {
-      try { return JSON.parse(saved); } catch (e) {}
+      try {
+        return Object.assign(def, JSON.parse(saved));
+      } catch (e) {}
     }
-    const def = {};
-    DUES_COLUMNS_SPEC.forEach(c => def[c.id] = true);
-    def['session'] = false; // default false
     return def;
   }
 
   function applyColumnVisibility() {
     const config = getSavedColumnConfig();
     DUES_COLUMNS_SPEC.forEach(c => {
-      const isVisible = Boolean(config[c.id]);
+      const isVisible = config[c.id] !== false;
       const elements = document.querySelectorAll('.col-' + c.id);
       elements.forEach(el => {
         if (isVisible) {
@@ -806,5 +1149,78 @@
     applyColumnVisibility();
     initDuesRowClick();
   });
+
+  async function loadDuesModal(targetId, url) {
+    const container = document.getElementById(targetId);
+    if (!container) return;
+    container.innerHTML = `
+      <div class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div class="bg-card text-card-foreground border border-border rounded-xl shadow-2xl p-5 flex items-center gap-3">
+          <div class="w-5 h-5 border-2 border-primary border-t-transparent rounded-full animate-spin"></div>
+          <span class="text-xs font-semibold text-foreground">Loading dialog...</span>
+        </div>
+      </div>
+    `;
+    try {
+      if (window.htmx && typeof window.htmx.ajax === 'function') {
+        await window.htmx.ajax('GET', url, { target: '#' + targetId, swap: 'innerHTML' });
+        if (window.lucide) lucide.createIcons();
+      } else {
+        const resp = await fetch(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        container.innerHTML = await resp.text();
+        container.querySelectorAll('script').forEach(s => {
+          const ns = document.createElement('script');
+          if (s.src) ns.src = s.src; else ns.textContent = s.textContent;
+          document.body.appendChild(ns);
+          ns.remove();
+        });
+        if (window.htmx) htmx.process(container);
+        if (window.lucide) lucide.createIcons();
+      }
+    } catch (e) {
+      container.innerHTML = '';
+      window.location.href = url.replace('/collect-modal/', '/collect/').replace('?', '?tab=collect&');
+    }
+  }
+
+  function openDuesCollectModal(studentId, admissionId, amount, paymentScope, extraChargeId) {
+    let url = `/fees/collect-modal/${studentId}/?`;
+    if (admissionId) url += `&admission_id=${encodeURIComponent(admissionId)}`;
+    if (amount) url += `&amount=${encodeURIComponent(amount)}`;
+    if (paymentScope) url += `&scope=${encodeURIComponent(paymentScope)}`;
+    if (extraChargeId) url += `&extra_charge_id=${encodeURIComponent(extraChargeId)}`;
+    loadDuesModal('collectFeeModalContainer', url);
+  }
+
+  function closeCollectFeeModal() {
+    const c = document.getElementById('collectFeeModalContainer');
+    if (c) c.innerHTML = '';
+    if (window.__reloadProfileOnModalClose) {
+      window.__reloadProfileOnModalClose = false;
+      window.location.reload();
+    }
+  }
+
+  window.onCollectFeeDone = function() {
+    closeCollectFeeModal();
+  };
+
+  function openReceiptModal(paymentId) {
+    loadDuesModal('feeReceiptModalContainer', `/fees/receipt-modal/${paymentId}/`);
+  }
+
+  function closeReceiptModal() {
+    const c = document.getElementById('feeReceiptModalContainer');
+    if (c) c.innerHTML = '';
+    if (window.__reloadProfileOnModalClose) {
+      window.__reloadProfileOnModalClose = false;
+      window.location.reload();
+    }
+  }
 </script>
+
+<!-- Quick Collect & Receipt Modal Containers -->
+<div id="collectFeeModalContainer"></div>
+<div id="feeReceiptModalContainer"></div>
 {% endblock %}

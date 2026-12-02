@@ -211,9 +211,13 @@
     <!-- Step 2: Selected Student Identity Hero Banner -->
     <div 
       id="feeCollectionEngineContainer"
-      data-total-fees="{{ fee_summary.total_fees|floatformat:0 }}"
-      data-paid-fees="{{ fee_summary.paid_fees|floatformat:0 }}"
-      data-pending-fees="{{ fee_summary.pending_fees|floatformat:0 }}"
+      data-total-fees="{{ fee_summary.net_session_fees|floatformat:'-2' }}"
+      data-paid-fees="{{ fee_summary.total_paid|floatformat:'-2' }}"
+      data-pending-fees="{% if target_previous_due %}{{ target_previous_due_remaining|floatformat:'-2' }}{% else %}{{ combined_pending|floatformat:'-2' }}{% endif %}"
+      data-tuition-pending="{{ fee_summary.tuition_pending|floatformat:'-2' }}"
+      data-extra-pending="{{ extra_scope_pending|floatformat:'-2' }}"
+      data-combined-pending="{{ combined_pending|floatformat:'-2' }}"
+      data-payment-scope="{{ payment_scope|default:'COMBINED' }}"
       data-other-sessions-pending="{{ fee_summary.other_sessions_pending|floatformat:0 }}"
       data-previous-pending="{{ fee_summary.other_sessions_pending|floatformat:0 }}"
       data-overall-pending="{{ fee_summary.overall_pending|floatformat:0 }}"
@@ -406,14 +410,20 @@
             <!-- Agreed Fees -->
             <div class="rounded-xl border border-border/80 bg-muted/20 p-3 shadow-2xs hover:border-primary/40 transition-all flex flex-col justify-between">
               <div class="flex items-center justify-between">
-                <span class="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Agreed Total</span>
+                <span class="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Net Session Fees</span>
                 <div class="w-6 h-6 rounded-lg bg-blue-500/10 text-blue-600 flex items-center justify-center">
                   <i data-lucide="receipt" class="w-3 h-3"></i>
                 </div>
               </div>
               <div class="mt-1.5">
-                <div class="text-lg sm:text-xl font-black text-foreground font-mono"><span class="font-rupee">₹</span>{{ fee_summary.total_fees|floatformat:0|intcomma }}</div>
-                <span class="text-[10px] text-muted-foreground">Session Package</span>
+                <div class="text-lg sm:text-xl font-black text-foreground font-mono"><span class="font-rupee">₹</span>{{ fee_summary.net_session_fees|floatformat:0|intcomma }}</div>
+                <span class="text-[10px] text-muted-foreground">
+                  {% if fee_summary.session_extra_total > 0 %}
+                    Tuition ₹{{ fee_summary.net_payable|floatformat:0|intcomma }} + Extra ₹{{ fee_summary.session_extra_total|floatformat:0|intcomma }}
+                  {% else %}
+                    Session Package
+                  {% endif %}
+                </span>
               </div>
             </div>
 
@@ -427,7 +437,13 @@
               </div>
               <div class="mt-1.5">
                 <div class="text-lg sm:text-xl font-black text-emerald-600 dark:text-emerald-400 font-mono"><span class="font-rupee">₹</span>{{ fee_summary.paid_fees|floatformat:0|intcomma }}</div>
-                <span class="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">Cleared into account</span>
+                <span class="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
+                  {% if fee_summary.session_extra_paid > 0 %}
+                    Tuition ₹{{ fee_summary.tuition_paid|floatformat:0|intcomma }} + Extra ₹{{ fee_summary.session_extra_paid|floatformat:0|intcomma }}
+                  {% else %}
+                    Cleared into account
+                  {% endif %}
+                </span>
               </div>
             </div>
 
@@ -441,7 +457,13 @@
               </div>
               <div class="mt-1.5">
                 <div class="text-lg sm:text-xl font-black text-rose-600 dark:text-rose-400 font-mono" id="sessionDueBadgeValue"><span class="font-rupee">₹</span>{{ fee_summary.pending_fees|floatformat:0|intcomma }}</div>
-                <span class="text-[10px] text-rose-700/80 dark:text-rose-400/80">Current cycle balance</span>
+                <span class="text-[10px] text-rose-700/80 dark:text-rose-400/80">
+                  {% if fee_summary.session_extra_pending > 0 %}
+                    Tuition ₹{{ fee_summary.tuition_pending|floatformat:0|intcomma }} + Extra ₹{{ fee_summary.session_extra_pending|floatformat:0|intcomma }}
+                  {% else %}
+                    Current cycle balance
+                  {% endif %}
+                </span>
               </div>
             </div>
           </div>
@@ -536,8 +558,13 @@
               {% endif %}
 
               <!-- Active Session Fee Ledger Allocation Banner (Single Source of Truth) -->
+              {% if target_previous_due %}
+              <input type="hidden" name="target_type" value="PREVIOUS_DUE">
+              <input type="hidden" name="previous_due_id" value="{{ target_previous_due.id }}">
+              {% else %}
               <input type="hidden" name="target_type" value="ADMISSION">
               <input type="hidden" name="admission_id" value="{{ target_admission.id }}">
+              {% endif %}
 
               <div class="p-4 sm:p-5 rounded-2xl bg-primary/5 border border-primary/25 flex items-center justify-between gap-4 shadow-2xs" style="margin-bottom: 1.25rem;">
                 <div class="flex items-center gap-3.5">
@@ -545,6 +572,18 @@
                     <i data-lucide="calendar-check" class="w-5 h-5"></i>
                   </div>
                   <div>
+                    {% if target_previous_due %}
+                    <div class="text-xs sm:text-sm font-bold text-foreground flex items-center flex-wrap" style="gap: 0.5rem; margin-bottom: 0.25rem;">
+                      <span class="text-muted-foreground font-semibold">Collecting for Prior Session:</span>
+                      <span class="text-amber-700 font-black text-sm sm:text-base">{{ target_previous_due.original_session.name|default:"Previous Session" }}</span>
+                      <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500/10 text-amber-700 border border-amber-500/20">
+                        Carried Forward
+                      </span>
+                    </div>
+                    <p class="text-xs text-muted-foreground">
+                      This payment strictly credits the carried-forward prior session balance.
+                    </p>
+                    {% else %}
                     <div class="text-xs sm:text-sm font-bold text-foreground flex items-center flex-wrap" style="gap: 0.5rem; margin-bottom: 0.25rem;">
                       <span class="text-muted-foreground font-semibold">Collecting for:</span>
                       <span class="text-primary font-black text-sm sm:text-base underline decoration-primary/40 underline-offset-2" style="margin-right: 0.25rem;">{{ target_admission.session.name }}</span>
@@ -555,15 +594,77 @@
                     <p class="text-xs text-muted-foreground">
                       Payments strictly credit this session's ledger. To collect for another session, click its tab above.
                     </p>
+                    {% endif %}
                   </div>
                 </div>
                 <div class="text-right flex-shrink-0 pl-3">
-                  <span class="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block" style="margin-bottom: 0.25rem;">Session Due</span>
-                  <span class="text-base sm:text-lg font-extrabold font-mono text-rose-600 dark:text-rose-400">
-                    <span class="font-rupee">₹</span>{{ fee_summary.pending_fees|floatformat:0|intcomma }}
+                  <span class="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block" style="margin-bottom: 0.25rem;">Payable Total</span>
+                  <span class="text-base sm:text-lg font-extrabold font-mono text-rose-600 dark:text-rose-400" id="bannerScopeDueValue">
+                    {% if target_previous_due %}
+                    <span class="font-rupee">₹</span>{{ target_previous_due_remaining|floatformat:0|intcomma }}
+                    {% else %}
+                    <span class="font-rupee">₹</span>{{ combined_pending|floatformat:0|intcomma }}
+                    {% endif %}
                   </span>
                 </div>
               </div>
+
+              {% if pending_extra_charges and not target_previous_due %}
+              <!-- Collection Target / Fee Head Selector (Tuition vs Extra Charges) -->
+              <div class="p-4 rounded-2xl border space-y-3" style="margin-bottom: 1.25rem; border-color: #c7d2fe; background-color: #f5f7ff;">
+                <div class="grid grid-cols-1 gap-3">
+                  <div class="space-y-1">
+                    <label class="text-[11px] font-extrabold uppercase tracking-wider text-indigo-900 flex items-center gap-1.5">
+                      <i data-lucide="sliders" class="w-3.5 h-3.5 text-indigo-600"></i>
+                      Collection Target / Fee Head
+                    </label>
+                    <select
+                      name="payment_scope"
+                      id="fcPaymentScopeSelect"
+                      onchange="syncFeeCollectScope(true)"
+                      class="w-full h-10 rounded-xl border border-indigo-300 bg-white px-3 text-xs font-bold text-foreground focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                    >
+                      {% if fee_summary.tuition_pending > 0 and extra_scope_pending > 0 %}
+                      <option value="COMBINED" {% if payment_scope == 'COMBINED' %}selected{% endif %}>
+                        Combined (Tuition ₹{{ fee_summary.tuition_pending|floatformat:0|intcomma }} + Extra ₹{{ extra_scope_pending|floatformat:0|intcomma }})
+                      </option>
+                      {% endif %}
+                      {% if fee_summary.tuition_pending > 0 %}
+                      <option value="TUITION" {% if payment_scope == 'TUITION' %}selected{% endif %}>
+                        Tuition Installments Only (Due ₹{{ fee_summary.tuition_pending|floatformat:0|intcomma }})
+                      </option>
+                      {% endif %}
+                      {% if extra_scope_pending > 0 %}
+                      <option value="EXTRA_CHARGE" {% if payment_scope == 'EXTRA_CHARGE' %}selected{% endif %}>
+                        Extra Charges &amp; Add-ons Only (Due ₹{{ extra_scope_pending|floatformat:0|intcomma }})
+                      </option>
+                      {% endif %}
+                    </select>
+                  </div>
+
+                  <div id="fcExtraChargePickerWrap" class="{% if payment_scope != 'EXTRA_CHARGE' %}hidden {% endif %}space-y-1">
+                    <label class="text-[11px] font-extrabold uppercase tracking-wider text-indigo-900">Specific Extra Charge Item</label>
+                    <select
+                      name="extra_charge_id"
+                      id="fcExtraChargeSelect"
+                      onchange="syncFeeCollectScope(true)"
+                      class="w-full h-10 rounded-xl border border-indigo-300 bg-white px-3 text-xs font-semibold text-foreground focus:outline-none"
+                    >
+                      <option value="" data-balance="{{ extra_scope_pending|floatformat:'-2' }}">
+                        All Pending Extra Charges (FIFO — ₹{{ extra_scope_pending|floatformat:0|intcomma }})
+                      </option>
+                      {% for ch in pending_extra_charges %}
+                      <option value="{{ ch.id }}" data-balance="{{ ch.balance_remaining|floatformat:'-2' }}" {% if selected_extra_charge_id == ch.id|stringformat:'s' %}selected{% endif %}>
+                        {{ ch.category.name }}{% if ch.title %} - {{ ch.title }}{% endif %} • Due ₹{{ ch.balance_remaining|floatformat:0|intcomma }}
+                      </option>
+                      {% endfor %}
+                    </select>
+                  </div>
+                </div>
+              </div>
+              {% else %}
+              <input type="hidden" name="payment_scope" value="TUITION">
+              {% endif %}
 
               <!-- ============================================================== -->
               <!-- HERO AMOUNT INPUT SECTION (EMERALD GREEN, EXTRA LARGE)          -->
@@ -580,7 +681,7 @@
                   <div class="text-xs font-semibold text-muted-foreground flex items-center gap-1.5 self-start sm:self-auto flex-shrink-0">
                     <span>Max Allowed:</span>
                     <span class="font-bold text-rose-600 bg-rose-50 dark:bg-rose-950/40 px-2.5 py-1 rounded-md border border-rose-200 dark:border-rose-900/60 flex items-center gap-1" id="maxAllowedAmountBadge">
-                      <span class="font-rupee font-bold">₹</span><span class="font-mono">{{ fee_summary.pending_fees|floatformat:0|intcomma }}</span>
+                      <span class="font-rupee font-bold">₹</span><span class="font-mono" id="maxAllowedAmountValue">{% if target_previous_due %}{{ target_previous_due_remaining|floatformat:0|intcomma }}{% else %}{{ combined_pending|floatformat:0|intcomma }}{% endif %}</span>
                     </span>
                   </div>
                 </div>
@@ -594,9 +695,9 @@
                     type="number"
                     name="amount"
                     id="paymentAmountInput"
-                    min="1"
-                    max="{{ fee_summary.pending_fees|floatformat:0 }}"
-                    step="1"
+                    min="0.01"
+                    max="{% if target_previous_due %}{{ target_previous_due_remaining|floatformat:'-2' }}{% else %}{{ combined_pending|floatformat:'-2' }}{% endif %}"
+                    step="0.01"
                     value="{{ prefill_amount }}"
                     placeholder="0"
                     oninput="handlePaymentAmountChange(this.value)"
@@ -617,7 +718,7 @@
                     title="Pay full remaining due balance"
                   >
                     <i data-lucide="check" class="w-3.5 h-3.5"></i>
-                    <span>Pay Full Due (<span class="font-rupee">₹</span><span id="presetFullDueText">{{ fee_summary.pending_fees|floatformat:0|intcomma }}</span>)</span>
+                    <span>Pay Full Due (<span class="font-rupee">₹</span><span id="presetFullDueText">{% if target_previous_due %}{{ target_previous_due_remaining|floatformat:0|intcomma }}{% else %}{{ combined_pending|floatformat:0|intcomma }}{% endif %}</span>)</span>
                   </button>
                   <button
                     type="button"
@@ -880,7 +981,7 @@
                     <span id="liveTargetDueLabel">Session Due Pending:</span>
                   </span>
                   <span class="text-base font-bold font-mono text-foreground" id="liveTargetDueDisplay">
-                    <span class="font-rupee">₹</span>{{ fee_summary.pending_fees|floatformat:0|intcomma }}
+                    <span class="font-rupee">₹</span>{{ combined_pending|floatformat:0|intcomma }}
                   </span>
                 </div>
 
@@ -1051,7 +1152,13 @@
           Total Collections
         </span>
         <div class="text-2xl font-black text-foreground mt-1">₹{{ kpis.total_collected|floatformat:0|intcomma }}</div>
-        <p class="text-[11px] text-muted-foreground mt-0.5">Across all non-reversed receipts</p>
+        <p class="text-[11px] text-muted-foreground mt-0.5">
+          {% if kpis.total_extra > 0 or filters.head != 'ALL' %}
+            <span class="font-mono">Tuition ₹{{ kpis.total_tuition|floatformat:0|intcomma }} • Extra ₹{{ kpis.total_extra|floatformat:0|intcomma }}</span>
+          {% else %}
+            Across all non-reversed receipts
+          {% endif %}
+        </p>
       </div>
 
       <div class="rounded-xl border border-border bg-card p-4 shadow-sm">
@@ -1084,7 +1191,7 @@
 
     <!-- Filters Toolbar -->
     <div class="rounded-xl border border-border bg-card p-4 shadow-sm">
-      <form id="receiptsFilterForm" method="GET" action="{% url 'fee_collect' %}" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 items-end">
+      <form id="receiptsFilterForm" method="GET" action="{% url 'fee_collect' %}" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-3 items-end">
         <input type="hidden" name="tab" value="history">
         <input type="hidden" name="page_size" id="hiddenReceiptsPageSize" value="{{ filters.page_size|default:25 }}">
 
@@ -1130,6 +1237,21 @@
             <option value="CASH" {% if filters.payment_mode == 'CASH' %}selected{% endif %}>Cash</option>
             <option value="BANK_TRANSFER" {% if filters.payment_mode == 'BANK_TRANSFER' %}selected{% endif %}>Bank Transfer</option>
             <option value="CHEQUE" {% if filters.payment_mode == 'CHEQUE' %}selected{% endif %}>Cheque</option>
+          </select>
+        </div>
+
+        <!-- Fee Head -->
+        <div class="space-y-1">
+          <label class="text-xs font-semibold text-muted-foreground">Fee Head</label>
+          <select
+            name="head"
+            onchange="this.form.submit()"
+            class="text-xs h-9 w-full rounded-md border border-input bg-background px-2.5 focus:outline-none focus:ring-1 focus:ring-primary shadow-xs"
+          >
+            <option value="ALL" {% if filters.head == 'ALL' or not filters.head %}selected{% endif %}>All Heads (Combined)</option>
+            <option value="TUITION" {% if filters.head == 'TUITION' %}selected{% endif %}>Tuition Fees Only</option>
+            <option value="EXTRA" {% if filters.head == 'EXTRA' %}selected{% endif %}>Extra Charges Only</option>
+            <option value="COMBINED" {% if filters.head == 'COMBINED' %}selected{% endif %}>Mixed Receipts Only</option>
           </select>
         </div>
 
@@ -1246,7 +1368,7 @@
 
           <!-- Export Excel (.xlsx) -->
           <a
-            href="?tab=history&q={{ filters.q|urlencode }}&payment_mode={{ filters.payment_mode|urlencode }}&branch_id={{ filters.branch_id|urlencode }}&session_id={{ filters.session_id|urlencode }}&date_from={{ filters.date_from|urlencode }}&date_to={{ filters.date_to|urlencode }}&sort={{ filters.sort|urlencode }}&dir={{ filters.dir|urlencode }}&export=excel"
+            href="?tab=history&q={{ filters.q|urlencode }}&payment_mode={{ filters.payment_mode|urlencode }}&head={{ filters.head|urlencode }}&branch_id={{ filters.branch_id|urlencode }}&session_id={{ filters.session_id|urlencode }}&date_from={{ filters.date_from|urlencode }}&date_to={{ filters.date_to|urlencode }}&sort={{ filters.sort|urlencode }}&dir={{ filters.dir|urlencode }}&export=excel"
             class="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 hover:border-emerald-400 transition-all shadow-xs cursor-pointer"
             title="Download Excel (.xlsx) Spreadsheet"
           >
@@ -1256,7 +1378,7 @@
 
           <!-- Export PDF (.pdf) -->
           <a
-            href="?tab=history&q={{ filters.q|urlencode }}&payment_mode={{ filters.payment_mode|urlencode }}&branch_id={{ filters.branch_id|urlencode }}&session_id={{ filters.session_id|urlencode }}&date_from={{ filters.date_from|urlencode }}&date_to={{ filters.date_to|urlencode }}&sort={{ filters.sort|urlencode }}&dir={{ filters.dir|urlencode }}&export=pdf"
+            href="?tab=history&q={{ filters.q|urlencode }}&payment_mode={{ filters.payment_mode|urlencode }}&head={{ filters.head|urlencode }}&branch_id={{ filters.branch_id|urlencode }}&session_id={{ filters.session_id|urlencode }}&date_from={{ filters.date_from|urlencode }}&date_to={{ filters.date_to|urlencode }}&sort={{ filters.sort|urlencode }}&dir={{ filters.dir|urlencode }}&export=pdf"
             class="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 hover:border-rose-400 transition-all shadow-xs cursor-pointer"
             title="Download Landscape Executive PDF Report"
           >
@@ -1318,39 +1440,47 @@
                 </div>
               </th>
 
-              <!-- Col 6: Mode -->
-              <th class="py-2.5 px-3.5 text-left font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-paymentMode" onclick="sortTableByColumn('paymentsLedgerTable', 6, 'string')" title="Click to sort by Mode">
+              <!-- Col 6: Fee Head -->
+              <th class="py-2.5 px-3.5 text-left font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-feeHead" onclick="sortTableByColumn('paymentsLedgerTable', 6, 'string')" title="Click to sort by Fee Head">
                 <div class="inline-flex items-center gap-1">
-                  <span>Mode</span>
+                  <span>Fee Head</span>
                   <span class="sort-icon text-white/40 group-hover:text-amber-300 text-[10px] inline-block transition-colors" data-col="6">↕</span>
                 </div>
               </th>
 
-              <!-- Col 7: Amount (₹) -->
-              <th class="py-2.5 px-3.5 text-right font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-amount" onclick="sortTableByColumn('paymentsLedgerTable', 7, 'number')" title="Click to sort by Amount">
-                <div class="inline-flex items-center justify-end gap-1 w-full">
-                  <span>Amount (₹)</span>
+              <!-- Col 7: Mode -->
+              <th class="py-2.5 px-3.5 text-left font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-paymentMode" onclick="sortTableByColumn('paymentsLedgerTable', 7, 'string')" title="Click to sort by Mode">
+                <div class="inline-flex items-center gap-1">
+                  <span>Mode</span>
                   <span class="sort-icon text-white/40 group-hover:text-amber-300 text-[10px] inline-block transition-colors" data-col="7">↕</span>
                 </div>
               </th>
 
-              <!-- Col 8: Status -->
-              <th class="py-2.5 px-3.5 text-center font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-status" onclick="sortTableByColumn('paymentsLedgerTable', 8, 'string')" title="Click to sort by Status">
-                <div class="inline-flex items-center justify-center gap-1">
-                  <span>Status</span>
+              <!-- Col 8: Amount (₹) -->
+              <th class="py-2.5 px-3.5 text-right font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-amount" onclick="sortTableByColumn('paymentsLedgerTable', 8, 'number')" title="Click to sort by Amount">
+                <div class="inline-flex items-center justify-end gap-1 w-full">
+                  <span>Amount (₹)</span>
                   <span class="sort-icon text-white/40 group-hover:text-amber-300 text-[10px] inline-block transition-colors" data-col="8">↕</span>
                 </div>
               </th>
 
-              <!-- Col: Received By -->
-              <th class="py-2.5 px-3.5 text-left font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-receivedBy" onclick="sortTableByColumn('paymentsLedgerTable', 9, 'string')" title="Click to sort by Received By">
-                <div class="inline-flex items-center gap-1">
-                  <span>Received By</span>
+              <!-- Col 9: Status -->
+              <th class="py-2.5 px-3.5 text-center font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-status" onclick="sortTableByColumn('paymentsLedgerTable', 9, 'string')" title="Click to sort by Status">
+                <div class="inline-flex items-center justify-center gap-1">
+                  <span>Status</span>
                   <span class="sort-icon text-white/40 group-hover:text-amber-300 text-[10px] inline-block transition-colors" data-col="9">↕</span>
                 </div>
               </th>
 
-              <!-- Col 10: Actions (No Sort) -->
+              <!-- Col 10: Received By -->
+              <th class="py-2.5 px-3.5 text-left font-semibold cursor-pointer select-none hover:bg-[#1f2b48] transition-colors group col-receivedBy" onclick="sortTableByColumn('paymentsLedgerTable', 10, 'string')" title="Click to sort by Received By">
+                <div class="inline-flex items-center gap-1">
+                  <span>Received By</span>
+                  <span class="sort-icon text-white/40 group-hover:text-amber-300 text-[10px] inline-block transition-colors" data-col="10">↕</span>
+                </div>
+              </th>
+
+              <!-- Col 11: Actions (No Sort) -->
               <th class="py-2.5 px-3.5 text-right font-semibold pr-6 col-actions">Actions</th>
             </tr>
           </thead>
@@ -1389,6 +1519,21 @@
                 {{ p.branch.name }}
               </td>
 
+              <!-- Fee Head Badge -->
+              <td class="py-3 px-4 text-xs col-feeHead">
+                {% if p.report_head_type == 'EXTRA' %}
+                  <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-violet-500/10 text-violet-700 border border-violet-500/20">Extra Add-on</span>
+                {% elif p.report_head_type == 'COMBINED' %}
+                  <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/10 text-indigo-700 border border-indigo-500/20">Combined</span>
+                  <div class="text-[10px] text-muted-foreground font-mono mt-0.5">T: ₹{{ p.report_tuition_amount|floatformat:0|intcomma }} / E: ₹{{ p.report_extra_amount|floatformat:0|intcomma }}</div>
+                {% else %}
+                  <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/10 text-blue-700 border border-blue-500/20">Tuition Fee</span>
+                {% endif %}
+                {% if p.report_extra_items %}
+                  <div class="text-[10px] text-muted-foreground truncate max-w-[160px]" title="{{ p.report_extra_items }}">{{ p.report_extra_items }}</div>
+                {% endif %}
+              </td>
+
               <!-- Mode Badge -->
               <td class="py-3 px-4 col-paymentMode">
                 <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-muted text-foreground border border-border">
@@ -1399,10 +1544,15 @@
               <!-- Amount -->
               <td class="py-3 px-4 text-right font-mono font-bold text-sm text-foreground col-amount">
                 {% if p.is_reversed %}
-                <span class="line-through text-muted-foreground font-semibold">₹{{ p.total_amount|floatformat:0|intcomma }}</span>
+                <span class="line-through text-muted-foreground font-semibold">₹{{ p.report_effective_amount|default:p.total_amount|floatformat:0|intcomma }}</span>
                 <span class="block text-[10px] text-rose-600 font-bold font-sans">Refunded</span>
                 {% else %}
-                <span class="text-emerald-600">₹{{ p.total_amount|floatformat:0|intcomma }}</span>
+                <span class="text-emerald-600">₹{{ p.report_effective_amount|default:p.total_amount|floatformat:0|intcomma }}</span>
+                {% if filters.head == 'TUITION' or filters.head == 'EXTRA' %}
+                  {% if p.total_amount != p.report_effective_amount %}
+                  <span class="block text-[10px] font-normal text-muted-foreground">of ₹{{ p.total_amount|floatformat:0|intcomma }}</span>
+                  {% endif %}
+                {% endif %}
                 {% endif %}
               </td>
 
@@ -1496,7 +1646,7 @@
             </tr>
             {% empty %}
             <tr>
-              <td colspan="11" class="py-8 text-center text-xs text-muted-foreground">
+              <td colspan="12" class="py-8 text-center text-xs text-muted-foreground">
                 No payment receipts found matching your search criteria.
               </td>
             </tr>
@@ -1735,10 +1885,56 @@
   function getTargetDue() {
     const container = document.getElementById('feeCollectionEngineContainer');
     if (container) {
+      const scopeSel = document.getElementById('fcPaymentScopeSelect');
+      if (scopeSel) {
+        const sc = scopeSel.value;
+        if (sc === 'TUITION') return parseFloat(container.dataset.tuitionPending || '0') || 0;
+        if (sc === 'EXTRA_CHARGE') {
+          const chSel = document.getElementById('fcExtraChargeSelect');
+          if (chSel && chSel.selectedOptions && chSel.selectedOptions[0]) {
+            return parseFloat(chSel.selectedOptions[0].dataset.balance || container.dataset.extraPending || '0') || 0;
+          }
+          return parseFloat(container.dataset.extraPending || '0') || 0;
+        }
+        return parseFloat(container.dataset.combinedPending || '0') || 0;
+      }
       const pending = parseFloat(container.dataset.pendingFees);
       if (!isNaN(pending)) return pending;
     }
     return 0;
+  }
+
+  function syncFeeCollectScope(updateAmountInput) {
+    const scopeSel = document.getElementById('fcPaymentScopeSelect');
+    const chWrap = document.getElementById('fcExtraChargePickerWrap');
+    if (scopeSel && chWrap) {
+      const isExtra = scopeSel.value === 'EXTRA_CHARGE';
+      chWrap.classList.toggle('hidden', !isExtra);
+    }
+    const targetDue = getTargetDue();
+    const container = document.getElementById('feeCollectionEngineContainer');
+    if (container) container.dataset.pendingFees = String(targetDue);
+
+    const maxStr = Number.isInteger(targetDue) ? String(targetDue) : targetDue.toFixed(2);
+    const fmtDue = Math.round(targetDue).toLocaleString('en-IN');
+
+    const bannerDue = document.getElementById('bannerScopeDueValue');
+    if (bannerDue) bannerDue.innerHTML = `<span class="font-rupee">₹</span>${fmtDue}`;
+    const maxVal = document.getElementById('maxAllowedAmountValue');
+    if (maxVal) maxVal.textContent = fmtDue;
+    const presetTxt = document.getElementById('presetFullDueText');
+    if (presetTxt) presetTxt.textContent = fmtDue;
+    const liveTarget = document.getElementById('liveTargetDueDisplay');
+    if (liveTarget) liveTarget.innerHTML = `<span class="font-rupee">₹</span>${fmtDue}`;
+
+    const amtInput = document.getElementById('paymentAmountInput');
+    if (amtInput) {
+      amtInput.max = maxStr;
+      if (updateAmountInput && targetDue > 0) {
+        amtInput.value = maxStr;
+      }
+      handlePaymentAmountChange(amtInput.value);
+    }
   }
 
   function handlePaymentAmountChange(val) {
@@ -1940,9 +2136,13 @@
 
   // Initialize calculation on load
   document.addEventListener('DOMContentLoaded', function() {
-    const amountInput = document.getElementById('paymentAmountInput');
-    if (amountInput) {
-      handlePaymentAmountChange(amountInput.value);
+    if (document.getElementById('fcPaymentScopeSelect')) {
+      syncFeeCollectScope(false);
+    } else {
+      const amountInput = document.getElementById('paymentAmountInput');
+      if (amountInput) {
+        handlePaymentAmountChange(amountInput.value);
+      }
     }
   });
 
@@ -2047,6 +2247,7 @@
     { id: 'rollNo', label: 'Roll Number', defaultVisible: true },
     { id: 'standard', label: 'Class / Course', defaultVisible: true },
     { id: 'branch', label: 'Branch', defaultVisible: true },
+    { id: 'feeHead', label: 'Fee Head', defaultVisible: true },
     { id: 'paymentMode', label: 'Payment Mode', defaultVisible: true },
     { id: 'amount', label: 'Amount (₹)', defaultVisible: true },
     { id: 'status', label: 'Status', defaultVisible: true },

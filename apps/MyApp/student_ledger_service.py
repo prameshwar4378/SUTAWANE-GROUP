@@ -90,10 +90,46 @@ def build_student_ledger_payload(student_id):
     ).prefetch_related(
         'payments',
         'payments__allocations__installment',
+        'payments__extra_charge_allocations__extra_charge__category',
         'fee_plan__installments',
         'fee_plan__installments__allocations__payment',
         'fee_plan__discounts'
     ).order_by('session__start_date', 'created_at')
+    admissions_list = list(admissions_qs)
+
+    # All extra charges across all sessions (ordered chronologically)
+    all_charges = list(
+        student.extra_charges.select_related('category', 'admission', 'session', 'branch')
+        .order_by('charge_date', 'created_at')
+    )
+    adm_by_session = {}
+    for adm in admissions_list:
+        if adm.session_id and adm.session_id not in adm_by_session:
+            adm_by_session[adm.session_id] = adm
+    charges_by_adm = {adm.id: [] for adm in admissions_list}
+    unassigned_charges = []
+    for ch in all_charges:
+        if ch.admission_id and ch.admission_id in charges_by_adm:
+            charges_by_adm[ch.admission_id].append(ch)
+        elif ch.session_id and ch.session_id in adm_by_session:
+            charges_by_adm[adm_by_session[ch.session_id].id].append(ch)
+        else:
+            unassigned_charges.append(ch)
+
+    def _serialize_ledger_charge(ch):
+        return {
+            'id': ch.id,
+            'category_name': ch.category.name if ch.category else 'Charge',
+            'title': ch.title or '',
+            'label': f"{ch.category.name if ch.category else 'Charge'}" + (f" - {ch.title}" if ch.title else ""),
+            'session_name': ch.session.name if ch.session else (ch.admission.session.name if ch.admission and ch.admission.session else 'General'),
+            'charge_date': ch.charge_date,
+            'amount': ch.amount or MONEY_ZERO,
+            'paid_amount': ch.paid_amount or MONEY_ZERO,
+            'balance_remaining': ch.balance_remaining,
+            'status': ch.status,
+            'notes': ch.notes or '',
+        }
 
     # All student payment receipts across all sessions (audit trail includes reversed/refunded)
     all_payments_qs = student.payments.exclude(
@@ -103,7 +139,8 @@ def build_student_ledger_payload(student_id):
     ).select_related(
         'branch', 'session', 'admission', 'admission__session', 'previous_due', 'reversed_by'
     ).prefetch_related(
-        'allocations__installment'
+        'allocations__installment',
+        'extra_charge_allocations__extra_charge__category',
     ).order_by('payment_date', 'created_at')
 
     all_payments = list(all_payments_qs)
@@ -116,7 +153,7 @@ def build_student_ledger_payload(student_id):
     total_admission_payable = MONEY_ZERO
     total_admission_paid = MONEY_ZERO
 
-    for adm in admissions_qs:
+    for adm in admissions_list:
         session = adm.session
         s_id = str(session.id)
         if s_id not in sessions_dict:
@@ -133,14 +170,23 @@ def build_student_ledger_payload(student_id):
             }
 
         fp = getattr(adm, 'fee_plan', None)
-        adm_payable = fp.net_payable if (fp and fp.net_payable) else MONEY_ZERO
+        tuition_payable = fp.net_payable if (fp and fp.net_payable) else MONEY_ZERO
         total_fees = fp.total_fees if (fp and fp.total_fees) else MONEY_ZERO
         total_discount = fp.total_discount if (fp and fp.total_discount) else MONEY_ZERO
 
         # Payments explicitly tied to this admission
         adm_payments_list = [p for p in adm.payments.all() if not p.is_reversed]
-        adm_paid = sum((p.total_amount for p in adm_payments_list), MONEY_ZERO)
-        adm_pending = max(MONEY_ZERO, adm_payable - adm_paid)
+        adm_tuition_paid = sum((p.tuition_amount for p in adm_payments_list), MONEY_ZERO)
+        adm_tuition_pending = max(MONEY_ZERO, tuition_payable - adm_tuition_paid)
+
+        adm_charges = charges_by_adm.get(adm.id, [])
+        adm_extra_total = sum((c.amount or MONEY_ZERO for c in adm_charges), MONEY_ZERO)
+        adm_extra_paid = sum((c.paid_amount or MONEY_ZERO for c in adm_charges), MONEY_ZERO)
+        adm_extra_pending = sum((c.balance_remaining for c in adm_charges), MONEY_ZERO)
+
+        adm_payable = tuition_payable + adm_extra_total
+        adm_paid = adm_tuition_paid + adm_extra_paid
+        adm_pending = adm_tuition_pending + adm_extra_pending
 
         total_admission_payable += adm_payable
         total_admission_paid += adm_paid
@@ -151,7 +197,7 @@ def build_student_ledger_payload(student_id):
             for inst in sorted(fp.installments.all(), key=lambda x: x.installment_no):
                 inst_paid = sum((a.allocated_amount for a in inst.allocations.all() if not a.payment.is_reversed), MONEY_ZERO)
                 inst_pending = max(MONEY_ZERO, inst.amount_due - inst_paid)
-                is_cleared = (inst_pending <= 0) or (adm_pending <= 0)
+                is_cleared = (inst_pending <= 0) or (adm_tuition_pending <= 0)
                 status = 'PAID' if is_cleared else inst.status
                 installments_list.append({
                     'id': inst.id,
@@ -182,6 +228,8 @@ def build_student_ledger_payload(student_id):
             alloc_notes = []
             for alloc in p.allocations.all():
                 alloc_notes.append(f"{alloc.installment.label}: Rs.{int(alloc.allocated_amount)}")
+            for ea in p.extra_charge_allocations.all():
+                alloc_notes.append(f"+ {ea.display_label}: Rs.{int(ea.allocated_amount)}")
             batch_payments.append({
                 'id': p.id,
                 'receipt_number': p.receipt_number,
@@ -208,6 +256,13 @@ def build_student_ledger_payload(student_id):
             'admission_date': adm.admission_date,
             'total_fees': total_fees,
             'total_discount': total_discount,
+            'tuition_payable': tuition_payable,
+            'tuition_paid': adm_tuition_paid,
+            'tuition_pending': adm_tuition_pending,
+            'extra_total': adm_extra_total,
+            'extra_paid': adm_extra_paid,
+            'extra_pending': adm_extra_pending,
+            'extra_charges': [_serialize_ledger_charge(c) for c in adm_charges],
             'net_payable': adm_payable,
             'paid_amount': adm_paid,
             'pending_amount': adm_pending,
@@ -254,8 +309,14 @@ def build_student_ledger_payload(student_id):
         })
 
     # Consolidated Lifetime Financials (Synchronized single-source-of-truth)
-    lifetime_agreed = total_admission_payable + total_prev_outstanding
-    lifetime_paid = total_admission_paid + total_prev_collected
+    all_ex_tot = sum((c.amount or MONEY_ZERO for c in all_charges), MONEY_ZERO)
+    all_ex_paid = sum((c.paid_amount or MONEY_ZERO for c in all_charges), MONEY_ZERO)
+    all_ex_pend = sum((c.balance_remaining for c in all_charges), MONEY_ZERO)
+    unassigned_tot = sum((c.amount or MONEY_ZERO for c in unassigned_charges), MONEY_ZERO)
+    unassigned_paid = sum((c.paid_amount or MONEY_ZERO for c in unassigned_charges), MONEY_ZERO)
+
+    lifetime_agreed = total_admission_payable + unassigned_tot + total_prev_outstanding
+    lifetime_paid = total_admission_paid + unassigned_paid + total_prev_collected
     lifetime_pending = max(MONEY_ZERO, lifetime_agreed - lifetime_paid)
     lifetime_clearance_pct = round((lifetime_paid / lifetime_agreed * 100), 1) if lifetime_agreed > 0 else 100.0
 
@@ -282,6 +343,8 @@ def build_student_ledger_payload(student_id):
         alloc_items = []
         for alloc in p.allocations.all():
             alloc_items.append(f"{alloc.installment.label}: Rs.{int(alloc.allocated_amount)}")
+        for ea in p.extra_charge_allocations.all():
+            alloc_items.append(f"+ {ea.display_label}: Rs.{int(ea.allocated_amount)}")
 
         payments_ledger.append({
             'index': idx,
@@ -349,8 +412,13 @@ def build_student_ledger_payload(student_id):
             'previous_dues_total': total_prev_outstanding,
             'previous_dues_collected': total_prev_collected,
             'previous_dues_pending': max(MONEY_ZERO, total_prev_outstanding - total_prev_collected),
+            'extra_charges_total': all_ex_tot,
+            'extra_charges_paid': all_ex_paid,
+            'extra_charges_pending': all_ex_pend,
+            'extra_charges_count': len(all_charges),
         },
         'sessions': sessions_list,
+        'extra_charges': [_serialize_ledger_charge(c) for c in all_charges],
         'previous_dues': previous_dues_list,
         'payments_ledger': payments_ledger,
     }

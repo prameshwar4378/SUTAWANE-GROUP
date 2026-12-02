@@ -2137,12 +2137,12 @@ class BatchPromotionWorkflowTests(TestCase):
         self.assertEqual(str(resp.context['target_session'].id), str(self.session_next.id))
         self.assertIn(f'data-enrolled-sessions="{self.session_curr.id}"', html)
 
-    def test_batch_promote_creates_db_records_and_warns_when_zero_promoted(self):
+    def test_batch_promote_allows_multicourse_and_warns_on_same_course(self):
         from decimal import Decimal
         from .models import StudentAdmission
 
-        # 1. Attempting to promote into current session (already enrolled) skips all and renders warning
-        r_same = self.client.post(
+        # 1. Same session + DIFFERENT course (11th - CET) succeeds with unique auto-sequenced roll numbers
+        r_diff = self.client.post(
             reverse('batch_promote'),
             {
                 'student_ids': [str(self.student1.id), str(self.student1.id), str(self.student2.id)],
@@ -2153,12 +2153,50 @@ class BatchPromotionWorkflowTests(TestCase):
             },
             HTTP_HX_REQUEST='true',
         )
-        self.assertEqual(r_same.status_code, 200)
-        html_same = r_same.content.decode('utf-8')
-        self.assertIn('No Students Promoted (0 of 2)', html_same)
-        self.assertNotIn('Batch Promotion Completed!', html_same)
+        self.assertEqual(r_diff.status_code, 200)
+        html_diff = r_diff.content.decode('utf-8')
+        self.assertIn('Batch Promotion Completed!', html_diff)
+        self.assertNotIn('Same-Session / Same-Course Warning', html_diff)
+        self.assertEqual(
+            StudentAdmission.objects.filter(student=self.student1, session=self.session_curr).count(),
+            2,
+        )
 
-        # 2. Promoting into next session creates admissions, fee plans, and installments in DB
+        # 2. Same session + SAME course (10th Board) succeeds AND displays post-submit warning
+        r_same_course = self.client.post(
+            reverse('batch_promote'),
+            {
+                'student_ids': [str(self.student1.id)],
+                'target_session_id': str(self.session_curr.id),
+                'target_branch_id': 'KEEP',
+                'target_standard': '10th Board',
+                'default_total_fees': '20000',
+            },
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(r_same_course.status_code, 200)
+        html_same_course = r_same_course.content.decode('utf-8')
+        self.assertIn('Batch Promotion Completed!', html_same_course)
+        self.assertIn('Same-Session / Same-Course Warning', html_same_course)
+        self.assertIn('Aarav Sharma', html_same_course)
+
+        # 3. Single-student promote in same session + same course also succeeds with post-submit warning
+        r_single = self.client.post(
+            reverse('promote_student', args=[self.student2.id]),
+            {
+                'target_session_id': str(self.session_curr.id),
+                'target_branch_id': str(self.branch.id),
+                'target_standard': '10th Board',
+                'new_total_fees': '20000',
+            },
+            HTTP_HX_REQUEST='true',
+        )
+        self.assertEqual(r_single.status_code, 200)
+        html_single = r_single.content.decode('utf-8')
+        self.assertIn('Student Promoted Successfully!', html_single)
+        self.assertIn('already enrolled in', html_single)
+
+        # 4. Promoting into next session creates admissions, fee plans, and installments in DB
         r_next = self.client.post(
             reverse('batch_promote'),
             {
@@ -2178,6 +2216,1121 @@ class BatchPromotionWorkflowTests(TestCase):
             2,
         )
         adm1 = StudentAdmission.objects.get(student=self.student1, session=self.session_next)
-        self.assertEqual(adm1.roll_number, 'KPG-1')
+        self.assertTrue(adm1.roll_number.startswith('KPG-'))
         self.assertEqual(adm1.fee_plan.net_payable, Decimal('22000.00'))
         self.assertEqual(adm1.fee_plan.installments.count(), 1)
+
+
+class MultiSessionWhatsAppDuesTests(TestCase):
+    def test_receipt_and_reminder_messages_include_other_session_and_overall_dues(self):
+        from datetime import datetime
+        from decimal import Decimal
+        from django.utils import timezone
+        from .auth_utils import hash_password
+        from .models import AcademicSession, Branch, FeePlan, Installment, Payment, Student, StudentAdmission, SystemSetting, User
+        from .views import get_student_multi_session_dues_breakdown
+        from .whatsapp import build_fee_reminder_whatsapp_message, build_receipt_whatsapp_message
+
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+        pw_hash, pw_salt = hash_password('pass1234')
+        owner = User.objects.create(
+            username='wa_owner',
+            name='Owner',
+            password=pw_hash,
+            salt=pw_salt,
+            role='CLASS_OWNER',
+            is_active=True,
+        )
+        branch = Branch.objects.create(name='Kopargaon', code='KPG', is_active=True)
+        s1 = AcademicSession.objects.create(
+            name='2026-27',
+            display_name='2026-27',
+            start_date=timezone.make_aware(datetime(2026, 4, 1)),
+            end_date=timezone.make_aware(datetime(2027, 3, 31)),
+            is_current=True,
+            isActive=True,
+        )
+        s2 = AcademicSession.objects.create(
+            name='2027-28',
+            display_name='2027-28',
+            start_date=timezone.make_aware(datetime(2027, 4, 1)),
+            end_date=timezone.make_aware(datetime(2028, 3, 31)),
+            is_current=False,
+            isActive=True,
+        )
+        student = Student.objects.create(student_code='SC-2026-1534', full_name='Rameshwar Pawar', parent_phone='9373453785')
+
+        adm1 = StudentAdmission.objects.create(
+            student=student, branch=branch, session=s1, roll_number='KPG-1', standard='Test', is_active=True
+        )
+        fp1 = FeePlan.objects.create(admission=adm1, session=s1, total_fees=Decimal('25000.00'), net_payable=Decimal('25000.00'))
+        Installment.objects.create(fee_plan=fp1, installment_no=1, label='Session Fee', due_date=timezone.now(), amount_due=Decimal('25000.00'))
+        Payment.objects.create(
+            student=student, branch=branch, admission=adm1, session=s1,
+            receipt_number='2026-27-KPG-REC4', total_amount=Decimal('10000.00'), payment_mode='UPI', received_by=owner, created_by=owner
+        )
+
+        adm2 = StudentAdmission.objects.create(
+            student=student, branch=branch, session=s2, roll_number='KPG-1', standard='Information Technology (402)', is_active=True
+        )
+        fp2 = FeePlan.objects.create(admission=adm2, session=s2, total_fees=Decimal('20000.00'), net_payable=Decimal('20000.00'))
+        Installment.objects.create(fee_plan=fp2, installment_no=1, label='Session Fee', due_date=timezone.now(), amount_due=Decimal('20000.00'))
+
+        other_dues, other_total, overall_pend = get_student_multi_session_dues_breakdown(
+            student, exclude_admission_id=adm1.id, current_balance=Decimal('15000.00')
+        )
+        self.assertEqual(other_total, Decimal('20000.00'))
+        self.assertEqual(overall_pend, Decimal('35000.00'))
+        self.assertEqual(len(other_dues), 1)
+        self.assertEqual(other_dues[0]['standard'], 'Information Technology (402)')
+
+        rcpt_msg = build_receipt_whatsapp_message(
+            institute_name='YASH CAREER ACADEMY',
+            student_name=student.full_name,
+            student_code=student.student_code,
+            roll_number='KPG-1',
+            standard='Test',
+            receipt_number='2026-27-KPG-REC4',
+            total_amount=3000,
+            payment_date='01-Dec-2026',
+            payment_mode='UPI',
+            remaining_balance=15000,
+            branch_name='Kopargaon',
+            session_name='2026-27',
+            other_sessions_dues=other_dues,
+            overall_pending=float(overall_pend),
+        )
+        self.assertIn('Current Session Dues (2026-27): *₹15,000*', rcpt_msg)
+        self.assertIn('2027-28 (Information Technology (402)): *₹20,000*', rcpt_msg)
+        self.assertIn('OVERALL PENDING FEES (ALL SESSIONS): ₹35,000', rcpt_msg)
+
+        rem_msg = build_fee_reminder_whatsapp_message(
+            institute_name='YASH CAREER ACADEMY',
+            student_name=student.full_name,
+            student_code=student.student_code,
+            roll_number='KPG-1',
+            standard='Test',
+            current_pending_amount=15000,
+            previous_dues_pending=float(other_total),
+            overall_pending_amount=float(overall_pend),
+            session_name='2026-27',
+            branch_name='Kopargaon',
+            other_sessions_dues=other_dues,
+        )
+        self.assertIn('Current Session Pending (2026-27 - Test): *₹15,000*', rem_msg)
+        self.assertIn('2027-28 (Information Technology (402)): *₹20,000*', rem_msg)
+        self.assertIn('TOTAL OVERALL OUTSTANDING: ₹35,000', rem_msg)
+
+
+class StudentExtraChargesTests(TestCase):
+    def setUp(self):
+        from datetime import datetime
+        from decimal import Decimal
+        from django.utils import timezone
+        from .auth_utils import hash_password
+        from .models import AcademicSession, Branch, FeePlan, Student, StudentAdmission, SystemSetting, User
+
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+        pw_hash, pw_salt = hash_password('pass1234')
+        self.owner = User.objects.create(
+            username='ec_owner',
+            name='EC Owner',
+            password=pw_hash,
+            salt=pw_salt,
+            role='CLASS_OWNER',
+            is_active=True,
+        )
+        session = self.client.session
+        session['user_id'] = str(self.owner.id)
+        session['user_role'] = 'CLASS_OWNER'
+        session.save()
+
+        self.branch = Branch.objects.create(name='Kopargaon', code='KPG', is_active=True)
+        self.acad = AcademicSession.objects.create(
+            name='2027-28',
+            display_name='2027-28',
+            start_date=timezone.make_aware(datetime(2027, 4, 1)),
+            end_date=timezone.make_aware(datetime(2028, 3, 31)),
+            is_current=True,
+            isActive=True,
+        )
+        self.student = Student.objects.create(student_code='SC-2027-7001', full_name='Sneha Kulkarni', parent_phone='9876543219')
+        self.adm = StudentAdmission.objects.create(
+            student=self.student, branch=self.branch, session=self.acad, roll_number='KPG-10', standard='11th - CET', is_active=True
+        )
+        FeePlan.objects.create(admission=self.adm, session=self.acad, total_fees=Decimal('25000.00'), net_payable=Decimal('25000.00'))
+
+    def test_zero_refresh_charge_categories_and_student_extra_charges_crud(self):
+        # 1. Student profile renders Extra Charges card & Manage Charge Categories modal
+        page = self.client.get(reverse('student_detail', args=[self.student.id]))
+        self.assertEqual(page.status_code, 200)
+        html = page.content.decode('utf-8')
+        self.assertIn('Extra Charges &amp; Add-ons', html)
+        self.assertIn('Manage Charge Categories', html)
+
+        # 2. Add, edit, and duplicate-check category via AJAX API
+        r_add = self.client.post(
+            reverse('api_manage_extra_charge_categories'),
+            data={'action': 'add', 'name': 'Study Material'},
+            content_type='application/json',
+        )
+        self.assertEqual(r_add.status_code, 200)
+        cat_id = r_add.json()['category']['id']
+
+        r_edit = self.client.post(
+            reverse('api_manage_extra_charge_categories'),
+            data={'action': 'edit', 'id': cat_id, 'name': 'Books & Modules'},
+            content_type='application/json',
+        )
+        self.assertEqual(r_edit.status_code, 200)
+        self.assertEqual(r_edit.json()['category']['name'], 'Books & Modules')
+
+        # 3. Add extra charge to student & verify official receipt + protected category & charge deletion
+        r_ch = self.client.post(
+            reverse('api_student_extra_charges', args=[self.student.id]),
+            data={
+                'action': 'add',
+                'category_id': cat_id,
+                'admission_id': str(self.adm.id),
+                'title': 'Physics Set',
+                'amount': '1200',
+                'paid_amount': '500',
+                'payment_mode': 'UPI',
+                'reference_number': 'UTR-INIT-500',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(r_ch.status_code, 200)
+        d_ch = r_ch.json()
+        self.assertEqual(d_ch['summary']['total_amount'], 1200.0)
+        self.assertEqual(d_ch['summary']['total_paid'], 500.0)
+        self.assertEqual(d_ch['summary']['total_pending'], 700.0)
+        self.assertTrue(d_ch.get('payment_id'))
+        self.assertTrue(d_ch.get('receipt_number'))
+        self.assertIn('profile_snapshot', d_ch)
+        self.assertEqual(d_ch['profile_snapshot']['fee_summary']['net_session_fees'], 26200.0)
+        self.assertEqual(d_ch['profile_snapshot']['fee_summary']['total_paid'], 500.0)
+        self.assertEqual(d_ch['profile_snapshot']['fee_summary']['session_pending'], 25700.0)
+        charge_id = d_ch['charges'][0]['id']
+        r1_id = d_ch['payment_id']
+
+        r_prot = self.client.post(
+            reverse('api_manage_extra_charge_categories'),
+            data={'action': 'delete', 'id': cat_id},
+            content_type='application/json',
+        )
+        self.assertEqual(r_prot.status_code, 400)
+        self.assertTrue(r_prot.json().get('protected'))
+
+        # 4. Mark paid -> generates second official receipt & balance becomes 0
+        r_pay = self.client.post(
+            reverse('api_student_extra_charges', args=[self.student.id]),
+            data={'action': 'mark_paid', 'charge_id': charge_id, 'payment_mode': 'CASH'},
+            content_type='application/json',
+        )
+        self.assertEqual(r_pay.status_code, 200)
+        d_pay = r_pay.json()
+        self.assertEqual(d_pay['summary']['total_pending'], 0.0)
+        self.assertEqual(d_pay['charges'][0]['status'], 'PAID')
+        self.assertTrue(d_pay.get('payment_id'))
+        r2_id = d_pay['payment_id']
+
+        # 5. Financial Protection Guard blocks deleting charge with active receipts
+        r_del_blocked = self.client.post(
+            reverse('api_student_extra_charges', args=[self.student.id]),
+            data={'action': 'delete', 'charge_id': charge_id},
+            content_type='application/json',
+        )
+        self.assertEqual(r_del_blocked.status_code, 400)
+        self.assertTrue(r_del_blocked.json().get('protected'))
+
+        # 6. Void both official receipts -> rolls back charge paid_amount cleanly, allowing delete
+        for pid in (r1_id, r2_id):
+            rv = self.client.post(
+                reverse('payment_receipt_void', args=[pid]),
+                data={'refund_mode': 'CASH', 'reversal_reason': 'Test cleanup rollback'},
+                HTTP_ACCEPT='application/json',
+            )
+            self.assertEqual(rv.status_code, 200)
+
+        r_del_ch = self.client.post(
+            reverse('api_student_extra_charges', args=[self.student.id]),
+            data={'action': 'delete', 'charge_id': charge_id},
+            content_type='application/json',
+        )
+        self.assertEqual(r_del_ch.status_code, 200)
+        self.assertEqual(r_del_ch.json()['summary']['count'], 0)
+
+        r_del_cat = self.client.post(
+            reverse('api_manage_extra_charge_categories'),
+            data={'action': 'delete', 'id': cat_id},
+            content_type='application/json',
+        )
+        self.assertEqual(r_del_cat.status_code, 200)
+
+    def test_student_profile_kpis_multi_session_and_legacy_unreceipted_extra_charges(self):
+        """
+        Verify Net Session Fees, Total Fees Paid, Session Balance Due, Overall Outstanding Dues,
+        session cards, progress bar, and legacy unreceipted extra charge compatibility.
+        """
+        from decimal import Decimal
+        from datetime import datetime
+        from django.utils import timezone
+        from .models import (
+            AcademicSession, FeePlan, Installment, Payment, PaymentAllocation,
+            ExtraChargeCategory, StudentExtraCharge, StudentAdmission,
+        )
+
+        sess_prev = AcademicSession.objects.create(
+            name='2026-27',
+            display_name='2026-27',
+            start_date=timezone.make_aware(datetime(2026, 4, 1)),
+            end_date=timezone.make_aware(datetime(2027, 3, 31)),
+            is_current=False,
+            isActive=True,
+        )
+        adm_prev = StudentAdmission.objects.create(
+            student=self.student, branch=self.branch, session=sess_prev,
+            roll_number='KPG-2', standard='11th - CET', is_active=True,
+        )
+        FeePlan.objects.create(admission=adm_prev, session=sess_prev, total_fees=Decimal('22000.00'), net_payable=Decimal('22000.00'))
+
+        # On self.adm (2027-28, Net 25,000), pay ₹17,000 tuition -> ₹8,000 tuition due
+        fp_curr = self.adm.fee_plan
+        inst1 = Installment.objects.create(
+            fee_plan=fp_curr, installment_no=1, label='Term 1',
+            due_date=timezone.now(), amount_due=Decimal('17000.00'),
+        )
+        Installment.objects.create(
+            fee_plan=fp_curr, installment_no=2, label='Term 2',
+            due_date=timezone.now(), amount_due=Decimal('8000.00'),
+        )
+        tuition_rcpt = Payment.objects.create(
+            student=self.student, branch=self.branch, session=self.acad, admission=self.adm,
+            receipt_number='2027-28-KPG-REC1', total_amount=Decimal('17000.00'),
+            extra_charge_amount=Decimal('0.00'), payment_mode='UPI',
+            payment_date=timezone.now(), received_by=self.owner, created_by=self.owner,
+        )
+        PaymentAllocation.objects.create(payment=tuition_rcpt, installment=inst1, allocated_amount=Decimal('17000.00'))
+
+        # Add legacy unreceipted extra charge on 2027-28: ₹500 total, ₹100 paid, ₹400 pending
+        cat_books = ExtraChargeCategory.objects.create(name='Books', is_active=True)
+        StudentExtraCharge.objects.create(
+            student=self.student, admission=self.adm, branch=self.branch, session=self.acad,
+            category=cat_books, title='Test', amount=Decimal('500.00'), paid_amount=Decimal('100.00'),
+            status='PARTIAL', payment_mode='CASH', created_by=self.owner,
+        )
+
+        # Viewing 2027-28 profile: Net 25,500 | Paid 17,100 | Session Due 8,400 | Overall Due 30,400
+        res = self.client.get(reverse('student_detail', args=[self.student.id]) + f'?admission_id={self.adm.id}')
+        self.assertEqual(res.status_code, 200)
+        fs = res.context['fee_summary']
+        self.assertEqual(fs['net_session_fees'], Decimal('25500.00'))
+        self.assertEqual(fs['total_paid'], Decimal('17100.00'))
+        self.assertEqual(fs['session_pending'], Decimal('8400.00'))
+        self.assertEqual(fs['overall_pending'], Decimal('30400.00'))
+        self.assertEqual(fs['lifetime_total_fees'], Decimal('47500.00'))
+        self.assertEqual(fs['lifetime_paid_fees'], Decimal('17100.00'))
+
+        html = res.content.decode('utf-8')
+        self.assertIn('₹25,500', html)
+        self.assertIn('₹17,100', html)
+        self.assertIn('₹8,400', html)
+        self.assertIn('₹30,400', html)
+        self.assertIn('openCollectExtraChargeModal', html)
+
+        # Switching to 2026-27 keeps Overall Pending = 30,400 and shows 2026-27 pending = 22,000
+        res_prev = self.client.get(reverse('student_detail', args=[self.student.id]) + f'?admission_id={adm_prev.id}')
+        self.assertEqual(res_prev.status_code, 200)
+        fs_prev = res_prev.context['fee_summary']
+        self.assertEqual(fs_prev['net_session_fees'], Decimal('22000.00'))
+        self.assertEqual(fs_prev['total_paid'], Decimal('0.00'))
+        self.assertEqual(fs_prev['session_pending'], Decimal('22000.00'))
+        self.assertEqual(fs_prev['overall_pending'], Decimal('30400.00'))
+
+    def test_standard_payment_collection_scopes_modal_page_receipts_and_void_rollback(self):
+        """
+        End-to-end verification of:
+        - Tuition cleared while Extra Charge remains pending (installment still PAID)
+        - Standard Collect Fee Modal targeting specific EXTRA_CHARGE with partial & full payment
+        - Overpayment rejection
+        - Fee Collect Page COMBINED collection splitting tuition & extra cleanly
+        - Point-in-time receipt balance, thermal & A4 print particulars
+        - Quick fee search returning tuition + extra due
+        - Receipt refund/void atomically rolling back extra charge & tuition without corrupting FeePlan
+        - Account Statement HTML, PDF, and Excel exports reconciling with extra charges
+        """
+        from decimal import Decimal
+        from unittest.mock import patch
+        from django.utils import timezone
+        from .models import (
+            Installment, Payment, PaymentAllocation, ExtraChargeCategory,
+            StudentExtraCharge, ExtraChargePaymentAllocation,
+        )
+        from .views import get_payment_point_in_time_balance
+
+        fp = self.adm.fee_plan
+        inst1 = Installment.objects.create(
+            fee_plan=fp, installment_no=1, label='Full Tuition',
+            due_date=timezone.now(), amount_due=Decimal('25000.00'),
+        )
+        tuition_rcpt = Payment.objects.create(
+            student=self.student, branch=self.branch, session=self.acad, admission=self.adm,
+            receipt_number='2027-28-KPG-REC10', total_amount=Decimal('25000.00'),
+            extra_charge_amount=Decimal('0.00'), payment_mode='CASH',
+            payment_date=timezone.now(), received_by=self.owner, created_by=self.owner,
+        )
+        PaymentAllocation.objects.create(payment=tuition_rcpt, installment=inst1, allocated_amount=Decimal('25000.00'))
+
+        cat_books = ExtraChargeCategory.objects.create(name='Books', is_active=True)
+        cat_lab = ExtraChargeCategory.objects.create(name='Lab Fee', is_active=True)
+        ch_books = StudentExtraCharge.objects.create(
+            student=self.student, admission=self.adm, branch=self.branch, session=self.acad,
+            category=cat_books, title='NEET Kit', amount=Decimal('500.00'),
+            paid_amount=Decimal('100.00'), status='PARTIAL', created_by=self.owner,
+        )
+        ch_lab = StudentExtraCharge.objects.create(
+            student=self.student, admission=self.adm, branch=self.branch, session=self.acad,
+            category=cat_lab, title='Chemistry Lab', amount=Decimal('1000.00'),
+            paid_amount=Decimal('0.00'), status='PENDING', created_by=self.owner,
+        )
+
+        # Installment 1 stays cleared even though extra charges total ₹1,400 pending
+        detail = self.client.get(reverse('student_detail', args=[self.student.id]))
+        self.assertEqual(detail.status_code, 200)
+        self.assertTrue(detail.context['installments_data'][0]['is_cleared'])
+        self.assertEqual(detail.context['fee_summary']['tuition_pending'], Decimal('0.00'))
+        self.assertEqual(detail.context['fee_summary']['session_extra_pending'], Decimal('1400.00'))
+
+        # Fee search API returns ₹1400 due
+        search_res = self.client.get(reverse('api_students_fee_search') + '?q=Sneha')
+        self.assertEqual(search_res.status_code, 200)
+        self.assertIn('₹1400', search_res.content.decode('utf-8'))
+
+        # Collect Fee Modal GET targeting ch_books opens even though tuition is 0
+        m_get = self.client.get(
+            reverse('collect_fee_modal', args=[self.student.id]) + f'?admission_id={self.adm.id}&scope=EXTRA_CHARGE&extra_charge_id={ch_books.id}'
+        )
+        self.assertEqual(m_get.status_code, 200)
+        self.assertEqual(m_get.context['payment_scope'], 'EXTRA_CHARGE')
+        self.assertEqual(m_get.context['combined_pending'], Decimal('1400.00'))
+
+        with patch('MyApp.views.dispatch_whatsapp_message', return_value={'success': False}):
+            # Overpayment check on specific extra charge (400.01 > 400.00)
+            m_over = self.client.post(
+                reverse('collect_fee_modal', args=[self.student.id]),
+                {
+                    'admission_id': str(self.adm.id),
+                    'payment_scope': 'EXTRA_CHARGE',
+                    'extra_charge_id': str(ch_books.id),
+                    'amount': '400.01',
+                    'payment_mode': 'UPI',
+                },
+            )
+            self.assertEqual(m_over.status_code, 200)
+            self.assertIn('form_error', m_over.context)
+
+            # Partial collection ₹250 via Collect Fee Modal with UPI & UTR
+            m_ok = self.client.post(
+                reverse('collect_fee_modal', args=[self.student.id]),
+                {
+                    'admission_id': str(self.adm.id),
+                    'payment_scope': 'EXTRA_CHARGE',
+                    'extra_charge_id': str(ch_books.id),
+                    'amount': '250',
+                    'payment_mode': 'UPI',
+                    'reference_number': 'UTR-BOOK-250',
+                },
+            )
+            self.assertEqual(m_ok.status_code, 200)
+            self.assertTrue(m_ok.context.get('success'))
+
+        ch_books.refresh_from_db()
+        self.assertEqual(ch_books.paid_amount, Decimal('350.00'))
+        self.assertEqual(ch_books.status, 'PARTIAL')
+        p_book = Payment.objects.get(reference_number='UTR-BOOK-250')
+        self.assertEqual(p_book.extra_charge_amount, Decimal('250.00'))
+        self.assertEqual(p_book.tuition_amount, Decimal('0.00'))
+        self.assertEqual(get_payment_point_in_time_balance(p_book), Decimal('1150.00'))
+        self.assertEqual(ExtraChargePaymentAllocation.objects.filter(payment=p_book).count(), 1)
+
+        # Receipt modal & print pages include Category — Description directly without 'Extra Charge / Add-on:' prefix
+        rm_res = self.client.get(reverse('payment_receipt_modal', args=[p_book.id]))
+        self.assertEqual(rm_res.status_code, 200)
+        rm_html = rm_res.content.decode('utf-8')
+        self.assertIn('Books — NEET Kit', rm_html)
+        self.assertNotIn('Extra Charge / Add-on:', rm_html)
+
+        rp_res = self.client.get(reverse('payment_receipt_print', args=[p_book.id]) + '?format=a4_dual')
+        self.assertEqual(rp_res.status_code, 200)
+        rp_html = rp_res.content.decode('utf-8')
+        self.assertIn('Books — NEET Kit', rp_html)
+        self.assertNotIn('Extra Charge / Add-on:', rp_html)
+
+        # Account Statement HTML, PDF, and Excel reconcile cleanly with extra charges
+        stmt_html = self.client.get(reverse('student_statement', args=[self.student.id]))
+        self.assertEqual(stmt_html.status_code, 200)
+        self.assertIn('Extra Charges', stmt_html.content.decode('utf-8'))
+        self.assertEqual(stmt_html.context['lifetime_summary']['agreed_fees'], Decimal('26500.00'))
+        self.assertEqual(stmt_html.context['lifetime_summary']['paid_fees'], Decimal('25350.00'))
+        self.assertEqual(stmt_html.context['lifetime_summary']['pending_fees'], Decimal('1150.00'))
+
+        stmt_pdf = self.client.get(reverse('student_statement_pdf', args=[self.student.id]))
+        self.assertEqual(stmt_pdf.status_code, 200)
+        self.assertTrue(stmt_pdf.content.startswith(b'%PDF'))
+
+        stmt_xlsx = self.client.get(reverse('student_statement_excel', args=[self.student.id]))
+        self.assertEqual(stmt_xlsx.status_code, 200)
+        self.assertEqual(stmt_xlsx['Content-Type'], 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        self.assertTrue(stmt_xlsx.content.startswith(b'PK'))
+
+        # Combined payment via fee_collect page (add extra tuition ₹1,000 + collect ₹1,500 combined -> ₹1,000 tuition + ₹150 Books + ₹350 Lab)
+        fp.total_fees = Decimal('26000.00')
+        fp.net_payable = Decimal('26000.00')
+        fp.save()
+        with patch('MyApp.views.dispatch_whatsapp_message', return_value={'success': False}):
+            fc_res = self.client.post(
+                reverse('fee_collect'),
+                {
+                    'action': 'collect_payment',
+                    'student_id': str(self.student.id),
+                    'target_type': 'ADMISSION',
+                    'admission_id': str(self.adm.id),
+                    'payment_scope': 'COMBINED',
+                    'amount': '1500',
+                    'payment_mode': 'BANK_TRANSFER',
+                    'reference_number': 'NEFT-COMB-1500',
+                },
+            )
+            self.assertEqual(fc_res.status_code, 302)
+
+        p_comb = Payment.objects.get(reference_number='NEFT-COMB-1500')
+        self.assertEqual(p_comb.tuition_amount, Decimal('1000.00'))
+        self.assertEqual(p_comb.extra_charge_amount, Decimal('500.00'))
+        ch_books.refresh_from_db()
+        ch_lab.refresh_from_db()
+        self.assertEqual(ch_books.paid_amount, Decimal('500.00'))
+        self.assertEqual(ch_books.status, 'PAID')
+        self.assertEqual(ch_lab.paid_amount, Decimal('350.00'))
+        self.assertEqual(ch_lab.status, 'PARTIAL')
+
+        # Refund combined receipt via Student Profile -> rolls back Books to 350, Lab to 0, Tuition pending to 1000
+        rev_res = self.client.post(
+            reverse('student_detail', args=[self.student.id]),
+            {
+                'action': 'refund_payment',
+                'payment_id': str(p_comb.id),
+                'refund_mode': 'CASH',
+                'reversal_reason': 'Incorrect NEFT entry',
+            },
+        )
+        self.assertEqual(rev_res.status_code, 302)
+        p_comb.refresh_from_db()
+        ch_books.refresh_from_db()
+        ch_lab.refresh_from_db()
+        self.assertTrue(p_comb.is_reversed)
+        self.assertEqual(ch_books.paid_amount, Decimal('350.00'))
+        self.assertEqual(ch_books.status, 'PARTIAL')
+        self.assertEqual(ch_lab.paid_amount, Decimal('0.00'))
+        self.assertEqual(ch_lab.status, 'PENDING')
+
+        after_rev = self.client.get(reverse('student_detail', args=[self.student.id]))
+        self.assertEqual(after_rev.context['fee_summary']['tuition_pending'], Decimal('1000.00'))
+        self.assertEqual(after_rev.context['fee_summary']['session_extra_pending'], Decimal('1150.00'))
+        self.assertEqual(after_rev.context['fee_summary']['session_pending'], Decimal('2150.00'))
+
+        # Edit extra charge via zero-refresh API -> updates KPIs cleanly and prevents lowering below paid
+        r_edit_bad = self.client.post(
+            reverse('api_student_extra_charges', args=[self.student.id]),
+            data={'action': 'edit', 'charge_id': str(ch_books.id), 'amount': '200'},
+            content_type='application/json',
+        )
+        self.assertEqual(r_edit_bad.status_code, 400)
+
+        r_edit_ok = self.client.post(
+            reverse('api_student_extra_charges', args=[self.student.id]),
+            data={'action': 'edit', 'charge_id': str(ch_books.id), 'amount': '600', 'title': 'NEET Kit Updated'},
+            content_type='application/json',
+        )
+        self.assertEqual(r_edit_ok.status_code, 200)
+        snap = r_edit_ok.json()['profile_snapshot']['fee_summary']
+        self.assertEqual(snap['session_extra_pending'], 1250.0)
+        self.assertEqual(snap['session_pending'], 2250.0)
+        self.assertEqual(snap['net_session_fees'], 27600.0)
+
+        # Verify Tuition Fees Dues & Reports remain strictly uncorrupted by extra charge collections
+        dues_res = self.client.get(reverse('fees_dues'))
+        self.assertEqual(dues_res.status_code, 200)
+        reports_res = self.client.get(reverse('financial_reports'))
+        self.assertEqual(reports_res.status_code, 200)
+        students_res = self.client.get(reverse('students_list'))
+        self.assertEqual(students_res.status_code, 200)
+
+
+class ExtraChargeReportingSuiteTests(TestCase):
+    def setUp(self):
+        import datetime as dt
+        from decimal import Decimal
+        from django.core.cache import cache
+        from django.utils import timezone
+        from .auth_utils import hash_password
+        from .models import (
+            AcademicSession, Branch, Course, ExtraChargeCategory,
+            ExtraChargePaymentAllocation, FeePlan, Installment, Payment,
+            PaymentAllocation, Student, StudentAdmission, StudentExtraCharge,
+            SystemSetting, User,
+        )
+
+        cache.clear()
+        SystemSetting.objects.update_or_create(key='license_is_active', defaults={'value': 'true'})
+        SystemSetting.objects.update_or_create(key='license_expiry_date', defaults={'value': '2030-01-01'})
+
+        pw_hash, pw_salt = hash_password('pass1234')
+        self.owner = User.objects.create(
+            username='rpt_owner',
+            name='Report Owner',
+            password=pw_hash,
+            salt=pw_salt,
+            role='CLASS_OWNER',
+            is_active=True,
+        )
+        session = self.client.session
+        session['user_id'] = str(self.owner.id)
+        session['user_role'] = 'CLASS_OWNER'
+        session.save()
+
+        today = timezone.localtime().date()
+        self.branch = Branch.objects.create(name='Vaijapur Main', code='VJP', is_active=True)
+        self.course = Course.objects.create(name='11th - CET', is_active=True, sort_order=1)
+        self.acad = AcademicSession.objects.create(
+            name=f'{today.year}-{str(today.year + 1)[-2:]}',
+            display_name=f'{today.year}-{str(today.year + 1)[-2:]}',
+            start_date=timezone.make_aware(dt.datetime(today.year, 1, 1)),
+            end_date=timezone.make_aware(dt.datetime(today.year, 12, 31, 23, 59)),
+            is_current=True,
+            isActive=True,
+        )
+
+        # Student A: Tuition 10,000 (Paid 5,000 receipt + Combined 3,000 receipt [= 2,500 tuition + 500 extra]) -> Tuition Paid 7,500, Tuition Pending 2,500
+        # Extra Charges on Student A:
+        #   1) Books 500 (Paid via combined receipt -> receipted)
+        #   2) Lab Kit 1,000 (Paid 200 legacy unreceipted, 800 pending)
+        self.s1 = Student.objects.create(student_code='SC-RPT-1', full_name='Aarav Deshmukh', parent_phone='9800000001')
+        self.adm1 = StudentAdmission.objects.create(
+            student=self.s1, branch=self.branch, session=self.acad,
+            roll_number='VJP-1', standard='11th - CET', is_active=True,
+        )
+        self.fp1 = FeePlan.objects.create(
+            admission=self.adm1, session=self.acad,
+            total_fees=Decimal('10000.00'), net_payable=Decimal('10000.00'), created_by=self.owner,
+        )
+        self.inst1 = Installment.objects.create(
+            fee_plan=self.fp1, installment_no=1, label='Term 1',
+            due_date=timezone.now(), amount_due=Decimal('10000.00'),
+        )
+
+        self.cat_books = ExtraChargeCategory.objects.create(name='Books', is_active=True)
+        self.cat_lab = ExtraChargeCategory.objects.create(name='Lab Fee', is_active=True)
+
+        self.ch_books = StudentExtraCharge.objects.create(
+            student=self.s1, admission=self.adm1, branch=self.branch, session=self.acad,
+            category=self.cat_books, title='CET Book Set', amount=Decimal('500.00'),
+            paid_amount=Decimal('500.00'), status='PAID', payment_mode='UPI', created_by=self.owner,
+        )
+        self.ch_lab = StudentExtraCharge.objects.create(
+            student=self.s1, admission=self.adm1, branch=self.branch, session=self.acad,
+            category=self.cat_lab, title='Lab Manual', amount=Decimal('1000.00'),
+            paid_amount=Decimal('200.00'), status='PARTIAL', payment_mode='CASH', created_by=self.owner,
+        )
+
+        # Receipt 1: Pure Tuition 5,000 CASH
+        self.p_tuition = Payment.objects.create(
+            student=self.s1, branch=self.branch, session=self.acad, admission=self.adm1,
+            receipt_number='RPT-TUI-1', total_amount=Decimal('5000.00'),
+            extra_charge_amount=Decimal('0.00'), payment_mode='CASH',
+            payment_date=timezone.now(), received_by=self.owner, created_by=self.owner,
+        )
+        PaymentAllocation.objects.create(payment=self.p_tuition, installment=self.inst1, allocated_amount=Decimal('5000.00'))
+
+        # Receipt 2: Combined 3,000 UPI (2,500 Tuition + 500 Books Extra)
+        self.p_comb = Payment.objects.create(
+            student=self.s1, branch=self.branch, session=self.acad, admission=self.adm1,
+            receipt_number='RPT-CMB-2', total_amount=Decimal('3000.00'),
+            extra_charge_amount=Decimal('500.00'), payment_mode='UPI',
+            payment_date=timezone.now(), received_by=self.owner, created_by=self.owner,
+        )
+        PaymentAllocation.objects.create(payment=self.p_comb, installment=self.inst1, allocated_amount=Decimal('2500.00'))
+        ExtraChargePaymentAllocation.objects.create(
+            payment=self.p_comb, extra_charge=self.ch_books,
+            charge_label='Books - CET Book Set', allocated_amount=Decimal('500.00'),
+        )
+
+        # Student B: Tuition completely PAID (4,000), but has unpaid Extra Charge ID Card (300)
+        self.s2 = Student.objects.create(student_code='SC-RPT-2', full_name='Meera Joshi', parent_phone='9800000002')
+        self.adm2 = StudentAdmission.objects.create(
+            student=self.s2, branch=self.branch, session=self.acad,
+            roll_number='VJP-2', standard='11th - CET', is_active=True,
+        )
+        self.fp2 = FeePlan.objects.create(
+            admission=self.adm2, session=self.acad,
+            total_fees=Decimal('4000.00'), net_payable=Decimal('4000.00'), created_by=self.owner,
+        )
+        self.inst2 = Installment.objects.create(
+            fee_plan=self.fp2, installment_no=1, label='Full Tuition',
+            due_date=timezone.now(), amount_due=Decimal('4000.00'),
+        )
+        self.p_s2 = Payment.objects.create(
+            student=self.s2, branch=self.branch, session=self.acad, admission=self.adm2,
+            receipt_number='RPT-S2-3', total_amount=Decimal('4000.00'),
+            extra_charge_amount=Decimal('0.00'), payment_mode='CASH',
+            payment_date=timezone.now(), received_by=self.owner, created_by=self.owner,
+        )
+        PaymentAllocation.objects.create(payment=self.p_s2, installment=self.inst2, allocated_amount=Decimal('4000.00'))
+        self.ch_idcard = StudentExtraCharge.objects.create(
+            student=self.s2, admission=self.adm2, branch=self.branch, session=self.acad,
+            category=self.cat_books, title='ID & Locker Card', amount=Decimal('300.00'),
+            paid_amount=Decimal('0.00'), status='PENDING', created_by=self.owner,
+        )
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_dashboard_and_cache_signals_with_extra_charges(self):
+        from decimal import Decimal
+        from .cache_utils import get_namespace_version
+        from .models import StudentExtraCharge
+
+        # Expected Totals:
+        # Tuition Agreed = 10,000 + 4,000 = 14,000
+        # Extra Agreed   = 500 + 1,000 + 300 = 1,800
+        # Combined Agreed = 15,800
+        # Tuition Paid = 5,000 + 2,500 + 4,000 = 11,500
+        # Extra Paid   = 500 (receipted) + 200 (legacy) = 700
+        # Combined Paid = 12,200
+        # Tuition Pending = 2,500; Extra Pending = 1,100; Combined Pending = 3,600
+        dash = self.client.get(reverse('dashboard') + f'?session_id={self.acad.id}')
+        self.assertEqual(dash.status_code, 200)
+        ss = dash.context['session_stats']
+        self.assertEqual(ss['tuition_expected'], Decimal('14000.00'))
+        self.assertEqual(ss['extra_expected'], Decimal('1800.00'))
+        self.assertEqual(ss['total_expected_fees'], Decimal('15800.00'))
+        self.assertEqual(ss['total_collected_fees'], Decimal('12200.00'))
+        self.assertEqual(ss['total_pending_fees'], Decimal('3600.00'))
+
+        # Verify cache namespace versions bump automatically when extra charge changes
+        v_reports_before = get_namespace_version('reports')
+        v_dues_before = get_namespace_version('dues')
+        StudentExtraCharge.objects.create(
+            student=self.s2, admission=self.adm2, branch=self.branch, session=self.acad,
+            category=self.cat_lab, title='Extra Mock Test', amount=Decimal('100.00'),
+            paid_amount=Decimal('0.00'), status='PENDING', created_by=self.owner,
+        )
+        self.assertGreater(get_namespace_version('reports'), v_reports_before)
+        self.assertGreater(get_namespace_version('dues'), v_dues_before)
+
+    def test_financial_reports_suite_heads_and_extra_charges_tab_and_exports(self):
+        import io
+        from openpyxl import load_workbook
+
+        # 1. SESSION_AUDIT COMBINED
+        res_comb = self.client.get(reverse('api_session_audit') + f'?session_id={self.acad.id}&head=COMBINED')
+        self.assertEqual(res_comb.status_code, 200)
+        d_comb = res_comb.json()
+        self.assertEqual(float(d_comb['summary']['totalFeesAgreed']), 15800.0)
+        self.assertEqual(float(d_comb['summary']['totalCollections']), 12200.0)
+        self.assertEqual(float(d_comb['summary']['totalPendingDues']), 3600.0)
+        self.assertEqual(float(d_comb['summary']['tuitionAgreed']), 14000.0)
+        self.assertEqual(float(d_comb['summary']['extraAgreed']), 1800.0)
+
+        # 2. SESSION_AUDIT TUITION ONLY
+        res_tui = self.client.get(reverse('api_session_audit') + f'?session_id={self.acad.id}&head=TUITION')
+        self.assertEqual(res_tui.status_code, 200)
+        d_tui = res_tui.json()
+        self.assertEqual(float(d_tui['summary']['totalFeesAgreed']), 14000.0)
+        self.assertEqual(float(d_tui['summary']['totalCollections']), 11500.0)
+        self.assertEqual(float(d_tui['summary']['totalPendingDues']), 2500.0)
+
+        # 3. SESSION_AUDIT EXTRA ONLY
+        res_ext = self.client.get(reverse('api_session_audit') + f'?session_id={self.acad.id}&head=EXTRA')
+        self.assertEqual(res_ext.status_code, 200)
+        d_ext = res_ext.json()
+        self.assertEqual(float(d_ext['summary']['totalFeesAgreed']), 1800.0)
+        self.assertEqual(float(d_ext['summary']['totalCollections']), 700.0)
+        self.assertEqual(float(d_ext['summary']['totalPendingDues']), 1100.0)
+
+        # 4. Simplified UI labels & Excel/PDF exports for SESSION_AUDIT
+        aud_page = self.client.get(reverse('financial_reports') + f'?tab=SESSION_AUDIT&session_id={self.acad.id}&head=COMBINED')
+        self.assertEqual(aud_page.status_code, 200)
+        aud_html = aud_page.content.decode('utf-8')
+        for expected_lbl in ('Fees Collected', 'Fees Pending', 'Net Income', 'Collection %'):
+            self.assertIn(expected_lbl, aud_html)
+        for old_lbl in ('Realized Fees', 'Net Operating Surplus', 'Collection Rate'):
+            self.assertNotIn(old_lbl, aud_html)
+
+        ex_aud = self.client.get(reverse('financial_reports') + f'?tab=SESSION_AUDIT&session_id={self.acad.id}&head=COMBINED&export=excel')
+        self.assertEqual(ex_aud.status_code, 200)
+        self.assertTrue(ex_aud.content.startswith(b'PK'))
+        wb_aud = load_workbook(io.BytesIO(ex_aud.content))
+        ws1_hdrs = [wb_aud.worksheets[0].cell(row=4, column=c).value for c in range(1, wb_aud.worksheets[0].max_column + 1)]
+        self.assertIn('Fees Collected (Rs.)', ws1_hdrs)
+        self.assertIn('Fees Pending (Rs.)', ws1_hdrs)
+        self.assertIn('Net Income (Rs.)', ws1_hdrs)
+        self.assertIn('Collection %', ws1_hdrs)
+        self.assertEqual(wb_aud.worksheets[1].title, 'Course Breakdown')
+        self.assertIn('Extra Charges', wb_aud.sheetnames)
+
+        pdf_aud = self.client.get(reverse('financial_reports') + f'?tab=SESSION_AUDIT&session_id={self.acad.id}&head=EXTRA&export=pdf')
+        self.assertEqual(pdf_aud.status_code, 200)
+        self.assertTrue(pdf_aud.content.startswith(b'%PDF'))
+
+        # 5. PAYMENT_MODES under COMBINED, TUITION, EXTRA + exports
+        pm_comb = self.client.get(reverse('api_payment_modes') + f'?session_id={self.acad.id}&head=COMBINED').json()
+        self.assertEqual(float(pm_comb['totalCollected']), 12000.0)  # Receipted: 5000 + 3000 + 4000 = 12,000
+        pm_ext = self.client.get(reverse('api_payment_modes') + f'?session_id={self.acad.id}&head=EXTRA').json()
+        self.assertEqual(float(pm_ext['totalCollected']), 500.0)
+        pm_tui = self.client.get(reverse('api_payment_modes') + f'?session_id={self.acad.id}&head=TUITION').json()
+        self.assertEqual(float(pm_tui['totalCollected']), 11500.0)
+        pm_pdf = self.client.get(reverse('financial_reports') + f'?tab=PAYMENT_MODES&session_id={self.acad.id}&head=EXTRA&export=pdf')
+        self.assertTrue(pm_pdf.content.startswith(b'%PDF'))
+
+        # 6. EXTRA_CHARGES Tab (HTML, Pending filter, Excel, PDF)
+        ec_html = self.client.get(reverse('financial_reports') + f'?tab=EXTRA_CHARGES&session_id={self.acad.id}')
+        self.assertEqual(ec_html.status_code, 200)
+        self.assertIn('CET Book Set', ec_html.content.decode('utf-8'))
+        ec_pend = self.client.get(reverse('financial_reports') + f'?tab=EXTRA_CHARGES&session_id={self.acad.id}&ec_status=PENDING')
+        ec_pend_txt = ec_pend.content.decode('utf-8')
+        self.assertIn('Lab Manual', ec_pend_txt)
+        self.assertNotIn('CET Book Set', ec_pend_txt)
+        ec_xlsx = self.client.get(reverse('financial_reports') + f'?tab=EXTRA_CHARGES&session_id={self.acad.id}&export=excel')
+        self.assertTrue(ec_xlsx.content.startswith(b'PK'))
+        wb_ec = load_workbook(io.BytesIO(ec_xlsx.content))
+        self.assertEqual(wb_ec.sheetnames, ['Category Summary', 'Extra Charges Ledger', 'Pending Extra Dues'])
+        ec_pdf = self.client.get(reverse('financial_reports') + f'?tab=EXTRA_CHARGES&session_id={self.acad.id}&export=pdf')
+        self.assertTrue(ec_pdf.content.startswith(b'%PDF'))
+
+    def test_daily_and_user_reports_head_filtering_and_exports(self):
+        import io
+        from openpyxl import load_workbook
+
+        # 1. Day Book (today: 5000 + 3000 + 4000 = 12,000 combined; 11,500 tuition; 500 extra)
+        day_comb = self.client.get(reverse('api_reports_statement') + f'?preset=today&session_id={self.acad.id}&head=COMBINED')
+        self.assertEqual(day_comb.status_code, 200)
+        ds = day_comb.json()['summary']
+        self.assertEqual(float(ds['totalCollections']), 12000.0)
+        self.assertEqual(float(ds['tuitionCollections']), 11500.0)
+        self.assertEqual(float(ds['extraCollections']), 500.0)
+
+        day_tui = self.client.get(reverse('api_reports_statement') + f'?preset=today&session_id={self.acad.id}&head=TUITION').json()
+        self.assertEqual(float(day_tui['summary']['totalCollections']), 11500.0)
+        self.assertEqual(day_tui['summary']['collectionsCount'], 3)
+
+        day_ext = self.client.get(reverse('api_reports_statement') + f'?preset=today&session_id={self.acad.id}&head=EXTRA').json()
+        self.assertEqual(float(day_ext['summary']['totalCollections']), 500.0)
+        self.assertEqual(day_ext['summary']['collectionsCount'], 1)
+
+        day_xlsx = self.client.get(reverse('daily_reports') + f'?preset=today&session_id={self.acad.id}&head=COMBINED&export=excel')
+        self.assertTrue(day_xlsx.content.startswith(b'PK'))
+        wb_day = load_workbook(io.BytesIO(day_xlsx.content))
+        ws_day_col = wb_day['Fee Collections']
+        hdr_vals = [ws_day_col.cell(row=4, column=c).value for c in range(1, ws_day_col.max_column + 1)]
+        self.assertIn('Fee Head & Details', hdr_vals)
+
+        day_pdf = self.client.get(reverse('daily_reports') + f'?preset=today&session_id={self.acad.id}&head=EXTRA&export=pdf')
+        self.assertTrue(day_pdf.content.startswith(b'%PDF'))
+
+        # 2. User Activity Audit Report
+        u_ext = self.client.get(reverse('user_report') + f'?preset=today&user_id={self.owner.id}&head=EXTRA')
+        self.assertEqual(u_ext.status_code, 200)
+        self.assertEqual(float(u_ext.context['report']['summary']['total_collected']), 500.0)
+
+        u_tab = self.client.get(reverse('user_report') + f'?preset=today&user_id={self.owner.id}&tab=EXTRA_CHARGES')
+        self.assertEqual(u_tab.status_code, 200)
+        u_html = u_tab.content.decode('utf-8')
+        self.assertIn('Lab Manual', u_html)
+        self.assertIn('ID &amp; Locker Card', u_html)
+
+        u_xlsx = self.client.get(reverse('user_report') + f'?preset=today&user_id={self.owner.id}&head=COMBINED&export=excel')
+        self.assertTrue(u_xlsx.content.startswith(b'PK'))
+        wb_u = load_workbook(io.BytesIO(u_xlsx.content))
+        ws_u_col = wb_u['Fee Collections']
+        self.assertEqual(ws_u_col.cell(row=4, column=11).value, 'Amount Paid (Rs.)')
+        self.assertEqual(ws_u_col.cell(row=ws_u_col.max_row, column=11).value, 12000.0)
+        self.assertIn('Extra Charges', wb_u.sheetnames)
+
+        u_pdf = self.client.get(reverse('user_report') + f'?preset=today&user_id={self.owner.id}&head=COMBINED&export=pdf')
+        self.assertTrue(u_pdf.content.startswith(b'%PDF'))
+
+    def test_dues_register_receipts_history_and_students_directory_extra_charges(self):
+        import io
+        from decimal import Decimal
+        from openpyxl import load_workbook
+
+        # 1. Dues Register: ALL includes Tuition (2,500) + Lab (800) + ID Card (300) = 3,600
+        dues_all = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&due_head=ALL')
+        self.assertEqual(dues_all.status_code, 200)
+        self.assertEqual(dues_all.context['kpis']['total_pending_amount'], Decimal('3600.00'))
+        self.assertEqual(dues_all.context['kpis']['extra_pending_amount'], Decimal('1100.00'))
+
+        # Tuition-only hides ID Card & Lab Extra Charges
+        dues_tui = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&due_head=TUITION')
+        tui_txt = dues_tui.content.decode('utf-8')
+        self.assertEqual(dues_tui.context['kpis']['total_pending_amount'], Decimal('2500.00'))
+        self.assertNotIn('ID &amp; Locker Card', tui_txt)
+
+        # Extra-only surfaces tuition-cleared Student B (Meera) & Student A's Lab Manual
+        dues_ext = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&due_head=EXTRA')
+        ext_txt = dues_ext.content.decode('utf-8')
+        self.assertEqual(dues_ext.context['kpis']['total_pending_amount'], Decimal('1100.00'))
+        self.assertIn('Meera Joshi', ext_txt)
+        self.assertIn('ID &amp; Locker Card', ext_txt)
+        self.assertIn('Lab Manual', ext_txt)
+        self.assertIn('scope=EXTRA_CHARGE&extra_charge_id=', ext_txt)
+
+        dues_xlsx = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&due_head=EXTRA&export=excel')
+        self.assertTrue(dues_xlsx.content.startswith(b'PK'))
+        dues_pdf = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&due_head=EXTRA&export=pdf')
+        self.assertTrue(dues_pdf.content.startswith(b'%PDF'))
+
+        # 2. Receipts History: head filtering & exports
+        hist_ext = self.client.get(reverse('fee_collect') + f'?tab=history&session_id={self.acad.id}&head=EXTRA')
+        self.assertEqual(hist_ext.status_code, 200)
+        self.assertEqual(hist_ext.context['kpis']['total_collected'], Decimal('500.00'))
+        hist_tui = self.client.get(reverse('fee_collect') + f'?tab=history&session_id={self.acad.id}&head=TUITION')
+        self.assertEqual(hist_tui.context['kpis']['total_collected'], Decimal('11500.00'))
+        hist_cmb = self.client.get(reverse('fee_collect') + f'?tab=history&session_id={self.acad.id}&head=COMBINED')
+        self.assertEqual(hist_cmb.context['kpis']['total_collected'], Decimal('3000.00'))
+        hist_xlsx = self.client.get(reverse('fee_collect') + f'?tab=history&session_id={self.acad.id}&head=EXTRA&export=excel')
+        self.assertTrue(hist_xlsx.content.startswith(b'PK'))
+        wb_h = load_workbook(io.BytesIO(hist_xlsx.content))
+        self.assertIn('Fee Head & Details', [wb_h.active.cell(row=4, column=c).value for c in range(1, wb_h.active.max_column + 1)])
+        hist_pdf = self.client.get(reverse('fee_collect') + f'?tab=history&session_id={self.acad.id}&head=EXTRA&export=pdf')
+        self.assertTrue(hist_pdf.content.startswith(b'%PDF'))
+
+        # 3. Student Directory: combined Agreed / Paid / Pending & fee_status=PARTIAL catches Meera Joshi
+        st_res = self.client.get(reverse('students_list') + f'?session_id={self.acad.id}')
+        self.assertEqual(st_res.status_code, 200)
+        m = st_res.context['metrics']
+        self.assertEqual(m['total_session_fees'], Decimal('15800.00'))
+        self.assertEqual(m['total_session_paid'], Decimal('12200.00'))
+        self.assertEqual(m['total_session_pending'], Decimal('3600.00'))
+        self.assertEqual(m['total_overall_pending'], Decimal('3600.00'))
+
+        # Meera Joshi (4,000 paid of 4,300 combined) must appear under PARTIAL & HAS_DUES, NOT PAID
+        st_partial = self.client.get(reverse('students_list') + f'?session_id={self.acad.id}&fee_status=PARTIAL')
+        self.assertIn('Meera Joshi', st_partial.content.decode('utf-8'))
+        st_paid = self.client.get(reverse('students_list') + f'?session_id={self.acad.id}&fee_status=PAID')
+        self.assertNotIn('Meera Joshi', st_paid.content.decode('utf-8'))
+        st_xlsx = self.client.get(reverse('students_list') + f'?session_id={self.acad.id}&export=excel')
+        self.assertTrue(st_xlsx.content.startswith(b'PK'))
+        st_pdf = self.client.get(reverse('students_list') + f'?session_id={self.acad.id}&export=pdf')
+        self.assertTrue(st_pdf.content.startswith(b'%PDF'))
+
+    def test_dues_register_view_modes_prior_dues_modal_guard_whatsapp_and_exports(self):
+        import datetime as dt
+        import io
+        import re
+        from decimal import Decimal
+        from django.utils import timezone
+        from openpyxl import load_workbook
+        from .models import AcademicSession, PreviousSessionDue
+        from .whatsapp import build_fee_reminder_whatsapp_message
+
+        today = timezone.localtime().date()
+
+        # 1. INDIVIDUAL vs COMBINED view modes under due_head=ALL
+        ind_res = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=INDIVIDUAL&due_head=ALL')
+        self.assertEqual(ind_res.status_code, 200)
+        self.assertEqual(ind_res.context['filters']['view_mode'], 'INDIVIDUAL')
+        self.assertEqual(len(ind_res.context['dues']), 3)
+        self.assertEqual(ind_res.context['kpis']['total_pending_amount'], Decimal('3600.00'))
+
+        cmb_res = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=ALL')
+        self.assertEqual(cmb_res.status_code, 200)
+        cmb_html = cmb_res.content.decode('utf-8')
+        self.assertEqual(cmb_res.context['filters']['view_mode'], 'COMBINED')
+        self.assertEqual(len(cmb_res.context['dues']), 2)
+        self.assertEqual(cmb_res.context['kpis']['total_pending_amount'], Decimal('3600.00'))
+        self.assertEqual(cmb_res.context['kpis']['tuition_pending_amount'], Decimal('2500.00'))
+        self.assertEqual(cmb_res.context['kpis']['extra_pending_amount'], Decimal('1100.00'))
+        self.assertIn('Student-Wise Combined', cmb_html)
+        self.assertIn('Combined Due', cmb_html)
+        self.assertIn('openDuesCollectModal', cmb_html)
+
+        rows_by_stu = {row['student_id']: row for row in cmb_res.context['dues']}
+        aarav_row = rows_by_stu[self.s1.id]
+        meera_row = rows_by_stu[self.s2.id]
+        self.assertAlmostEqual(aarav_row['balance_remaining'], 3300.0)
+        self.assertAlmostEqual(aarav_row['tuition_part_balance'], 2500.0)
+        self.assertAlmostEqual(aarav_row['extra_part_balance'], 800.0)
+        self.assertEqual(aarav_row['items_count'], 2)
+        self.assertEqual(aarav_row['collect_scope'], 'COMBINED')
+        self.assertAlmostEqual(meera_row['balance_remaining'], 300.0)
+        self.assertAlmostEqual(meera_row['extra_part_balance'], 300.0)
+        self.assertEqual(meera_row['collect_scope'], 'EXTRA_CHARGE')
+
+        # 2. COMBINED + due_head filtering, search, and feeHead sorting
+        cmb_tui = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=TUITION')
+        self.assertEqual(len(cmb_tui.context['dues']), 1)
+        self.assertEqual(cmb_tui.context['kpis']['total_pending_amount'], Decimal('2500.00'))
+
+        cmb_ext = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=EXTRA')
+        self.assertEqual(len(cmb_ext.context['dues']), 2)
+        self.assertEqual(cmb_ext.context['kpis']['total_pending_amount'], Decimal('1100.00'))
+
+        cmb_search = self.client.get(
+            reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=ALL&q=Manual&sort=feeHead&dir=asc'
+        )
+        self.assertEqual(cmb_search.status_code, 200)
+        self.assertEqual(len(cmb_search.context['dues']), 1)
+        self.assertEqual(cmb_search.context['dues'][0]['student_id'], self.s1.id)
+
+        # 3. KPI status links preserve view_mode, due_head, and session_id
+        partial_href = re.search(r'href="([^"]*status=PARTIAL[^"]*)"', cmb_html)
+        self.assertIsNotNone(partial_href)
+        self.assertIn('view_mode=COMBINED', partial_href.group(1))
+        self.assertIn('due_head=ALL', partial_href.group(1))
+        self.assertIn(f'session_id={self.acad.id}', partial_href.group(1))
+
+        # 4. Exports under BOTH COMBINED and INDIVIDUAL view modes
+        cmb_xlsx = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=ALL&export=excel')
+        self.assertTrue(cmb_xlsx.content.startswith(b'PK'))
+        wb_cmb = load_workbook(io.BytesIO(cmb_xlsx.content))
+        self.assertIn('Student-Wise Dues', wb_cmb.sheetnames)
+        ws_cmb = wb_cmb['Student-Wise Dues']
+        self.assertEqual(ws_cmb.cell(row=ws_cmb.max_row, column=12).value, 3600.0)
+        self.assertTrue(self.client.get(
+            reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=ALL&export=pdf'
+        ).content.startswith(b'%PDF'))
+
+        ind_xlsx = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=INDIVIDUAL&due_head=ALL&export=excel')
+        self.assertTrue(ind_xlsx.content.startswith(b'PK'))
+        wb_ind = load_workbook(io.BytesIO(ind_xlsx.content))
+        self.assertIn('Consolidated Dues', wb_ind.sheetnames)
+        self.assertEqual(wb_ind['Consolidated Dues'].cell(row=wb_ind['Consolidated Dues'].max_row, column=12).value, 3600.0)
+        self.assertTrue(self.client.get(
+            reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=INDIVIDUAL&due_head=ALL&export=pdf'
+        ).content.startswith(b'%PDF'))
+
+        # 5. Graceful update_due_date guard for non-installment IDs (no 404/500)
+        for bad_id in ('ex_999', 'prev_999', 'comb_999'):
+            guard_res = self.client.post(
+                reverse('fees_dues') + f'?session_id={self.acad.id}',
+                {'action': 'update_due_date', 'installment_id': bad_id, 'new_due_date': '2026-12-28'},
+            )
+            self.assertEqual(guard_res.status_code, 302)
+
+        # 6. WhatsApp reminder formatting for Tuition + Extra Add-ons and standalone Extra Charges
+        wa_both = build_fee_reminder_whatsapp_message(
+            student_name='Aarav Deshmukh',
+            student_code=self.s1.student_code,
+            roll_number=self.adm1.roll_number,
+            standard='11th - CET',
+            current_pending_amount=3300,
+            previous_dues_pending=0,
+            overall_pending_amount=3300,
+            next_due_date=today.strftime('%d %B %Y'),
+            branch_name='Vaijapur Main',
+            session_name=self.acad.display_name,
+            tuition_pending_amount=2500,
+            extra_pending_amount=800,
+            extra_items_summary='Lab Fee - Lab Manual',
+        )
+        self.assertIn('Tuition Fee', wa_both)
+        self.assertIn('Extra Add-ons', wa_both)
+        self.assertIn('Lab Manual', wa_both)
+
+        wa_extra_only = build_fee_reminder_whatsapp_message(
+            student_name='Meera Joshi',
+            student_code=self.s2.student_code,
+            roll_number=self.adm2.roll_number,
+            standard='11th - CET',
+            current_pending_amount=300,
+            previous_dues_pending=0,
+            overall_pending_amount=300,
+            next_due_date=today.strftime('%d %B %Y'),
+            session_name=self.acad.display_name,
+            tuition_pending_amount=0,
+            extra_pending_amount=300,
+            extra_items_summary='Books - ID & Locker Card',
+        )
+        self.assertIn('Extra Charges', wa_extra_only)
+        self.assertIn('ID & Locker Card', wa_extra_only)
+
+        # 7. PreviousSessionDue visibility & end-to-end PREVIOUS_DUE settlement
+        prev_acad = AcademicSession.objects.create(
+            name=f'{today.year - 1}-{str(today.year)[-2:]}',
+            display_name=f'{today.year - 1}-{str(today.year)[-2:]}',
+            start_date=timezone.make_aware(dt.datetime(today.year - 1, 1, 1)),
+            end_date=timezone.make_aware(dt.datetime(today.year - 1, 12, 31, 23, 59)),
+            is_current=False,
+            isActive=True,
+        )
+        prev_due = PreviousSessionDue.objects.create(
+            student=self.s2,
+            original_session=prev_acad,
+            current_session=self.acad,
+            outstanding_amount=Decimal('1500.00'),
+            collected_amount=Decimal('0.00'),
+            description='Prior Session Balance',
+        )
+        dues_with_prev = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=INDIVIDUAL&due_head=ALL')
+        self.assertEqual(dues_with_prev.context['kpis']['total_pending_amount'], Decimal('5100.00'))
+        self.assertIn(f'previous_due_id={prev_due.id}', dues_with_prev.content.decode('utf-8'))
+
+        cmb_with_prev = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=ALL')
+        meera_cmb = {r['student_id']: r for r in cmb_with_prev.context['dues']}[self.s2.id]
+        self.assertAlmostEqual(meera_cmb['balance_remaining'], 1800.0)
+        self.assertAlmostEqual(meera_cmb['prior_part_balance'], 1500.0)
+        self.assertAlmostEqual(meera_cmb['extra_part_balance'], 300.0)
+
+        collect_prev_get = self.client.get(
+            reverse('fee_collect') + f'?tab=collect&student_id={self.s2.id}&previous_due_id={prev_due.id}'
+        )
+        self.assertEqual(collect_prev_get.status_code, 200)
+        prev_get_html = collect_prev_get.content.decode('utf-8')
+        self.assertIn('value="PREVIOUS_DUE"', prev_get_html)
+        self.assertIn(f'value="{prev_due.id}"', prev_get_html)
+
+        collect_prev_post = self.client.post(
+            reverse('fee_collect'),
+            {
+                'action': 'collect_payment',
+                'student_id': str(self.s2.id),
+                'target_type': 'PREVIOUS_DUE',
+                'previous_due_id': str(prev_due.id),
+                'amount': '1500',
+                'payment_mode': 'CASH',
+                'payment_date': today.strftime('%Y-%m-%d'),
+            },
+        )
+        self.assertEqual(collect_prev_post.status_code, 302)
+        prev_due.refresh_from_db()
+        self.assertEqual(prev_due.collected_amount, Decimal('1500.00'))
+        self.assertTrue(prev_due.is_cleared)
+
+        # 8. In-place Quick Collect Modal GET & POST settles Aarav's combined Tuition + Extra dues
+        modal_get = self.client.get(
+            reverse('collect_fee_modal', kwargs={'student_id': self.s1.id}) + f'?admission_id={self.adm1.id}&scope=COMBINED'
+        )
+        self.assertEqual(modal_get.status_code, 200)
+        self.assertIn('3300', modal_get.content.decode('utf-8'))
+
+        modal_post = self.client.post(
+            reverse('collect_fee_modal', kwargs={'student_id': self.s1.id}) + f'?admission_id={self.adm1.id}',
+            {
+                'admission_id': str(self.adm1.id),
+                'payment_scope': 'COMBINED',
+                'amount': '3300',
+                'payment_mode': 'UPI',
+                'payment_date': today.strftime('%Y-%m-%d'),
+            },
+        )
+        self.assertEqual(modal_post.status_code, 200)
+        self.ch_lab.refresh_from_db()
+        self.assertEqual(self.ch_lab.status, 'PAID')
+
+        dues_after = self.client.get(reverse('fees_dues') + f'?session_id={self.acad.id}&view_mode=COMBINED&due_head=ALL')
+        self.assertEqual(dues_after.context['kpis']['total_pending_amount'], Decimal('300.00'))
+        self.assertEqual(len(dues_after.context['dues']), 1)
+        self.assertEqual(dues_after.context['dues'][0]['student_id'], self.s2.id)

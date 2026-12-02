@@ -238,6 +238,7 @@ def export_student_ledger_pdf(ledger_data):
     institute = ledger_data['institute']
     summary = ledger_data['lifetime_summary']
     sessions = ledger_data['sessions']
+    extra_charges = ledger_data.get('extra_charges', [])
     previous_dues = ledger_data.get('previous_dues', [])
     payments_ledger = ledger_data.get('payments_ledger', [])
 
@@ -456,6 +457,51 @@ def export_student_ledger_pdf(ledger_data):
         elements.append(Spacer(1, 6))
 
     # -------------------------------------------------------------
+    # 4.5 Extra Charges & Add-ons (if any)
+    # -------------------------------------------------------------
+    if extra_charges:
+        elements.append(Paragraph("<b>EXTRA CHARGES &amp; ADD-ONS</b>", subtitle_style))
+        elements.append(Spacer(1, 3))
+        ec_headers = [
+            Paragraph("Category", th_style),
+            Paragraph("Description", th_style),
+            Paragraph("Session", th_style),
+            Paragraph("Date", th_style),
+            Paragraph("Amount", th_right_style),
+            Paragraph("Paid", th_right_style),
+            Paragraph("Balance", th_right_style),
+            Paragraph("Status", th_style),
+        ]
+        ec_rows = [ec_headers]
+        for ch in extra_charges:
+            dt_str = ch['charge_date'].strftime('%d-%b-%Y') if ch.get('charge_date') else '-'
+            ec_rows.append([
+                Paragraph(safe_xml_text(ch['category_name']), cell_bold_style),
+                Paragraph(safe_xml_text(ch.get('title') or '-'), cell_regular_style),
+                Paragraph(safe_xml_text(ch.get('session_name') or 'General'), cell_muted_style),
+                Paragraph(safe_xml_text(dt_str), cell_muted_style),
+                Paragraph(safe_xml_text(format_currency_inr(ch['amount'])), cell_right_reg),
+                Paragraph(safe_xml_text(format_currency_inr(ch['paid_amount'])), cell_green_bold),
+                Paragraph(
+                    safe_xml_text(format_currency_inr(ch['balance_remaining'])),
+                    cell_red_bold if ch['balance_remaining'] > 0 else cell_right_reg,
+                ),
+                Paragraph(safe_xml_text(ch['status']), cell_bold_style),
+            ])
+        ec_table = Table(ec_rows, colWidths=[85, 130, 75, 65, 50, 50, 50, 50])
+        ec_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor(COLOR_NAVY_PRIMARY)),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor(COLOR_BORDER)),
+            ('TOPPADDING', (0, 0), (-1, -1), 2.5),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 2.5),
+            ('LEFTPADDING', (0, 0), (-1, -1), 4),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ]))
+        elements.append(ec_table)
+        elements.append(Spacer(1, 8))
+
+    # -------------------------------------------------------------
     # 5. Historical Previous Session Dues (if any)
     # -------------------------------------------------------------
     if previous_dues:
@@ -616,6 +662,7 @@ def export_student_ledger_excel(ledger_data):
     institute = ledger_data['institute']
     summary = ledger_data['lifetime_summary']
     sessions = ledger_data['sessions']
+    extra_charges = ledger_data.get('extra_charges', [])
     previous_dues = ledger_data.get('previous_dues', [])
     payments_ledger = ledger_data.get('payments_ledger', [])
     gen_at = ledger_data.get('generated_at_str', '')
@@ -985,6 +1032,90 @@ def export_student_ledger_excel(ledger_data):
         max_len = max((len(str(cell.value or '')) for cell in col if cell.row not in (1, 2, 3)), default=10)
         col_letter = get_column_letter(col[0].column)
         ws3.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 48)
+
+    # -------------------------------------------------------------
+    # Sheet 4: Extra Charges & Add-ons (if any)
+    # -------------------------------------------------------------
+    extra_charges = ledger_data.get('extra_charges', [])
+    if extra_charges:
+        ws4 = wb.create_sheet(title="Extra Charges")
+        ws4.views.sheetView[0].showGridLines = True
+
+        ws4.merge_cells("A1:I1")
+        ws4["A1"] = f"{institute.get('name', 'SUTAWANE CLASSES').upper()} — EXTRA CHARGES & ADD-ONS"
+        ws4["A1"].font = Font(name="Calibri", size=13, bold=True, color="1A2B4C")
+        ws4["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        ws4.row_dimensions[1].height = 26
+
+        ws4.merge_cells("A2:I2")
+        ws4["A2"] = f"Student: {student['full_name']} ({student['student_code']}) • Items: {len(extra_charges)}"
+        ws4["A2"].font = Font(name="Calibri", size=10, color="475569")
+        ws4["A2"].alignment = Alignment(horizontal="center", vertical="center")
+        ws4.row_dimensions[2].height = 20
+
+        headers4 = [
+            "#", "Category", "Description", "Academic Session", "Date",
+            "Amount (Rs.)", "Paid (Rs.)", "Balance (Rs.)", "Status"
+        ]
+        cur_row4 = 4
+        ws4.row_dimensions[cur_row4].height = 24
+        for c_idx, h in enumerate(headers4, start=1):
+            cell = ws4.cell(row=cur_row4, column=c_idx, value=h)
+            cell.font = hdr_font
+            cell.fill = HEADER_FILL
+            cell.alignment = Alignment(horizontal="right" if "Rs." in h else "left", vertical="center")
+            cell.border = THIN_BORDER
+
+        start_row4 = cur_row4 + 1
+        cur_row4 += 1
+        for idx4, ch in enumerate(extra_charges, start=1):
+            ws4.row_dimensions[cur_row4].height = 20
+            c_dt = ch['charge_date'].strftime('%d-%b-%Y') if ch.get('charge_date') else '-'
+            ws4.cell(row=cur_row4, column=1, value=idx4).alignment = Alignment(horizontal="center")
+            ws4.cell(row=cur_row4, column=2, value=ch['category_name'])
+            ws4.cell(row=cur_row4, column=3, value=ch.get('title') or '-')
+            ws4.cell(row=cur_row4, column=4, value=ch.get('session_name') or 'General')
+            ws4.cell(row=cur_row4, column=5, value=c_dt).alignment = Alignment(horizontal="center")
+
+            c6 = ws4.cell(row=cur_row4, column=6, value=float(ch['amount']))
+            c6.number_format = '#,##0.00'
+            c6.alignment = Alignment(horizontal="right")
+
+            c7 = ws4.cell(row=cur_row4, column=7, value=float(ch['paid_amount']))
+            c7.number_format = '#,##0.00'
+            c7.font = paid_font
+            c7.alignment = Alignment(horizontal="right")
+
+            c8 = ws4.cell(row=cur_row4, column=8, value=float(ch['balance_remaining']))
+            c8.number_format = '#,##0.00'
+            c8.font = due_font if ch['balance_remaining'] > 0 else normal_font
+            c8.alignment = Alignment(horizontal="right")
+
+            ws4.cell(row=cur_row4, column=9, value=ch['status']).alignment = Alignment(horizontal="center")
+            for col in range(1, 10):
+                ws4.cell(row=cur_row4, column=col).border = THIN_BORDER
+            cur_row4 += 1
+
+        if cur_row4 > start_row4:
+            ws4.row_dimensions[cur_row4].height = 24
+            ws4.merge_cells(f"A{cur_row4}:E{cur_row4}")
+            ws4[f"A{cur_row4}"] = "TOTAL EXTRA CHARGES:"
+            ws4[f"A{cur_row4}"].font = totals_bold
+            ws4[f"A{cur_row4}"].alignment = Alignment(horizontal="right", vertical="center")
+            for col_idx4, col_char, fnt in [(6, 'F', totals_bold), (7, 'G', totals_paid), (8, 'H', totals_due)]:
+                tc = ws4.cell(row=cur_row4, column=col_idx4, value=f"=SUM({col_char}{start_row4}:{col_char}{cur_row4-1})")
+                tc.number_format = '#,##0.00'
+                tc.font = fnt
+                tc.alignment = Alignment(horizontal="right", vertical="center")
+            for col in range(1, 10):
+                cell = ws4.cell(row=cur_row4, column=col)
+                cell.border = TOTALS_BORDER
+                cell.fill = TOTALS_FILL
+
+        for col in ws4.columns:
+            max_len = max((len(str(cell.value or '')) for cell in col if cell.row not in (1, 2, 3)), default=10)
+            col_letter = get_column_letter(col[0].column)
+            ws4.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 48)
 
     excel_buffer = io.BytesIO()
     wb.save(excel_buffer)

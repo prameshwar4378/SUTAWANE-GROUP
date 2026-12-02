@@ -75,6 +75,25 @@ def format_currency_inr(amount: float) -> str:
         return str(amount)
 
 
+def _format_other_sessions_dues_lines(other_sessions_dues):
+    """Format a list of other-session/course pending dues into clean bullet lines."""
+    if not other_sessions_dues:
+        return []
+    formatted = []
+    for item in other_sessions_dues:
+        try:
+            amt = float(item.get('pending', 0) or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+        if amt <= 0:
+            continue
+        sess = str(item.get('session_name') or 'Other Session').strip()
+        std = str(item.get('standard') or '').strip()
+        label = f"{sess} ({std})" if std else sess
+        formatted.append(f"  ◦ {label}: *₹{format_currency_inr(amt)}*")
+    return formatted
+
+
 def build_receipt_whatsapp_message(
     institute_name: str = 'Sutawane Classes',
     student_name: str = '',
@@ -88,24 +107,31 @@ def build_receipt_whatsapp_message(
     reference_number: str = '',
     remaining_balance: float = 0.0,
     branch_name: str = '',
-    helpline: str = ''
+    helpline: str = '',
+    session_name: str = '',
+    other_sessions_dues: list = None,
+    overall_pending: float = None,
 ) -> str:
     """
     Template for Fee Payment Receipt WhatsApp Message.
-    Matches React buildReceiptWhatsAppMessage exactly.
+    Includes current session balance plus any pending balances from other
+    academic sessions/courses and overall consolidated pending dues.
     """
     institute = (institute_name or 'Sutawane Classes').upper()
     branch_text = f"📍 *Branch:* {branch_name}\n" if branch_name else ""
     helpline_text = f"📞 *Helpline / Accounts:* {helpline}" if helpline else ""
     ref_text = f"\n• 🏦 Txn / Ref No: *{reference_number}*" if reference_number else ""
 
+    session_suffix = f" ({session_name})" if session_name else ""
     if remaining_balance is not None:
         if remaining_balance <= 0:
-            balance_text = "\n• 📊 Remaining Dues: *Nil (Fully Settled) ✅*"
+            balance_text = f"\n• 📊 Current Session Dues{session_suffix}: *Nil (Fully Settled) ✅*"
         else:
-            balance_text = f"\n• 📊 Remaining Dues: *₹{format_currency_inr(remaining_balance)}*"
+            balance_text = f"\n• 📊 Current Session Dues{session_suffix}: *₹{format_currency_inr(remaining_balance)}*"
     else:
         balance_text = ""
+
+    course_display = f"{standard or 'General'}{session_suffix}"
 
     lines = [
         f"🏛️ *{institute}*",
@@ -121,7 +147,7 @@ def build_receipt_whatsapp_message(
         lines.append(f"🆔 *Student ID:* *{student_code}*")
     if roll_number:
         lines.append(f"📋 *Roll Number:* *{roll_number}*")
-    lines.append(f"📚 *Class / Course:* *{standard or 'General'}*\n")
+    lines.append(f"📚 *Class / Course:* *{course_display}*\n")
 
     lines.append("💵 *PAYMENT SUMMARY:*")
     lines.append(f"• 🧾 Receipt No: *{receipt_number}*")
@@ -130,6 +156,24 @@ def build_receipt_whatsapp_message(
     lines.append(f"• 💰 Payment Mode: *{payment_mode}*{ref_text}")
     if balance_text:
         lines.append(balance_text.strip())
+
+    other_lines = _format_other_sessions_dues_lines(other_sessions_dues)
+    try:
+        overall_val = float(overall_pending) if overall_pending is not None else None
+    except (TypeError, ValueError):
+        overall_val = None
+    try:
+        curr_rem_val = float(remaining_balance) if remaining_balance is not None else 0.0
+    except (TypeError, ValueError):
+        curr_rem_val = 0.0
+
+    if other_lines or (overall_val is not None and overall_val > max(0.0, curr_rem_val)):
+        lines.append("\n📋 *OTHER SESSIONS / COURSES PENDING:*")
+        lines.extend(other_lines)
+        if overall_val is not None:
+            lines.append(f"• 🧾 *OVERALL PENDING FEES (ALL SESSIONS): ₹{format_currency_inr(overall_val)}*")
+    elif overall_val is not None and overall_val <= 0 and remaining_balance is not None and curr_rem_val <= 0:
+        lines.append("• 🧾 *Overall Pending (All Sessions): ₹0 (Nil) ✅*")
 
     lines.append("\n────────────────────────\n")
     lines.append("🙏 Thank you for your payment! Please retain this computer-generated confirmation for your records.\n")
@@ -154,14 +198,18 @@ def build_fee_reminder_whatsapp_message(
     next_due_date: str = None,
     branch_name: str = '',
     session_name: str = '',
-    helpline: str = ''
+    helpline: str = '',
+    other_sessions_dues: list = None,
+    tuition_pending_amount: float = None,
+    extra_pending_amount: float = None,
+    extra_items_summary: str = '',
 ) -> str:
     """
     Intelligent Fee Reminder WhatsApp Message Template with 4 distinct cases:
     1. Zero Dues (Appreciation note)
-    2. Both Current Session & Prior Year Dues Pending
-    3. Current Session Pending Only (Prior Dues Cleared)
-    4. Prior Year Carried Dues Pending Only (Current Session Settled)
+    2. Both Current Session & Other/Prior Session Dues Pending
+    3. Current Session Pending Only (Other/Prior Dues Cleared)
+    4. Other/Prior Session Dues Pending Only (Current Session Settled)
     """
     institute = (institute_name or 'Sutawane Classes').upper()
     branch_text = f"📍 *Branch:* {branch_name}\n" if branch_name else ""
@@ -170,6 +218,29 @@ def build_fee_reminder_whatsapp_message(
     curr = float(current_pending_amount or 0.0)
     prior = float(previous_dues_pending or 0.0)
     total = float(overall_pending_amount) if overall_pending_amount is not None else (curr + prior)
+
+    extra_amt = float(extra_pending_amount or 0.0)
+    tui_amt = float(tuition_pending_amount) if tuition_pending_amount is not None else max(0.0, curr - extra_amt)
+
+    other_lines = _format_other_sessions_dues_lines(other_sessions_dues)
+    other_block = ""
+    if other_lines:
+        other_block = "• ⏳ Other Sessions / Courses Pending:\n" + "\n".join(other_lines) + "\n"
+    elif prior > 0:
+        other_block = f"• ⏳ Other / Prior Session Dues: *₹{format_currency_inr(prior)}*\n"
+
+    curr_session_label = f" ({session_name}" + (f" - {standard}" if standard else "") + ")" if session_name else (f" ({standard})" if standard else "")
+    extra_tag = f" ({extra_items_summary})" if extra_items_summary else ""
+    curr_breakdown_block = f"• 📚 Current Session Pending{curr_session_label}: *₹{format_currency_inr(curr)}*\n"
+    if extra_amt > 0:
+        if tui_amt > 0:
+            curr_breakdown_block += (
+                f"   ↳ Tuition Fee: *₹{format_currency_inr(tui_amt)}* | Extra Add-ons{extra_tag}: *₹{format_currency_inr(extra_amt)}*\n"
+            )
+        else:
+            curr_breakdown_block = (
+                f"• 🧾 Extra Charges & Add-ons Pending{curr_session_label}{extra_tag}: *₹{format_currency_inr(extra_amt)}*\n"
+            )
 
     # CASE 1: 100% CLEARED
     if total <= 0 and curr <= 0 and prior <= 0:
@@ -188,7 +259,7 @@ def build_fee_reminder_whatsapp_message(
             + (f"• 📅 *Session:* *{session_name}*\n" if session_name else "")
             + f"\n🌟 *Current Fee Status:*\n"
             f"• 📚 Current Session Fee: *Paid in Full ✅*\n"
-            f"• ⏳ Prior Year Dues: *Nil (Cleared) ✅*\n"
+            f"• ⏳ Other / Prior Session Dues: *Nil (Cleared) ✅*\n"
             f"• 🧾 *Total Outstanding: ₹0 (Nil)*\n\n"
             f"Thank you sincerely for your timely payments and valued partnership in your child's education!\n\n"
             f"Warm Regards,\n"
@@ -196,7 +267,7 @@ def build_fee_reminder_whatsapp_message(
             f"{helpline_text}"
         )
 
-    # CASE 2: BOTH CURRENT AND PRIOR DUES PENDING
+    # CASE 2: BOTH CURRENT AND OTHER/PRIOR DUES PENDING
     if curr > 0 and prior > 0:
         due_str = f"📅 *Upcoming Due Date: {next_due_date}*\n" if next_due_date else ""
         return (
@@ -212,10 +283,10 @@ def build_fee_reminder_whatsapp_message(
             + (f"📚 *Class / Course:* *{standard}*\n" if standard else "")
             + (f"📅 *Academic Session:* *{session_name}*\n" if session_name else "")
             + f"\n💰 *FEE BALANCE BREAKDOWN:*\n"
-            f"• 📚 Current Session Pending: *₹{format_currency_inr(curr)}*\n"
-            f"• ⏳ Prior Session Outstanding Dues: *₹{format_currency_inr(prior)}*\n"
+            f"{curr_breakdown_block}"
+            f"{other_block}"
             f"────────────────────────\n"
-            f"🧾 *TOTAL NET OUTSTANDING: ₹{format_currency_inr(total)}*\n"
+            f"🧾 *TOTAL OVERALL OUTSTANDING: ₹{format_currency_inr(total)}*\n"
             f"{due_str}"
             f"────────────────────────\n\n"
             f"💳 *Payment Methods:*\n"
@@ -243,10 +314,10 @@ def build_fee_reminder_whatsapp_message(
             + (f"📚 *Class / Course:* *{standard}*\n" if standard else "")
             + (f"📅 *Academic Session:* *{session_name}*\n" if session_name else "")
             + f"\n💰 *FEE BALANCE SUMMARY:*\n"
-            f"• 📚 Current Session Pending: *₹{format_currency_inr(curr)}*\n"
-            f"• ⏳ Prior Session Dues: *Nil (Fully Cleared) ✅*\n"
+            f"{curr_breakdown_block}"
+            f"• ⏳ Other / Prior Session Dues: *Nil (Fully Cleared) ✅*\n"
             f"────────────────────────\n"
-            f"🧾 *NET DUE AMOUNT: ₹{format_currency_inr(curr)}*\n"
+            f"🧾 *OVERALL OUTSTANDING: ₹{format_currency_inr(curr)}*\n"
             f"{due_str}"
             f"────────────────────────\n\n"
             f"💳 *Payment Options:*\n"
@@ -258,25 +329,26 @@ def build_fee_reminder_whatsapp_message(
             f"{helpline_text}"
         )
 
-    # CASE 4: PRIOR YEAR DUES PENDING ONLY
+    # CASE 4: OTHER / PRIOR SESSION DUES PENDING ONLY
     return (
         f"🏛️ *{institute}*\n"
         f"{branch_text}"
         f"────────────────────────\n"
         f"📢 *OFFICIAL FEE PAYMENT REMINDER*\n\n"
         f"Dear Parent, Greetings! 🙏\n"
-        f"This is a reminder regarding the carried-forward academic dues for:\n\n"
+        f"This is a reminder regarding the pending academic dues for:\n\n"
         f"🎓 *Student Name:* *{student_name}*\n"
         + (f"🆔 *Student ID:* *{student_code}*\n" if student_code else "")
         + (f"📋 *Roll Number:* *{roll_number}*\n" if roll_number else "")
         + (f"📚 *Class / Course:* *{standard}*\n" if standard else "")
+        + (f"📅 *Academic Session:* *{session_name}*\n" if session_name else "")
         + f"\n💰 *FEE BALANCE BREAKDOWN:*\n"
-        f"• 📚 Current Session: *Paid in Full (Nil) ✅*\n"
-        f"• ⏳ Prior Session Carried Dues: *₹{format_currency_inr(prior)}*\n"
+        f"• 📚 Current Session{curr_session_label}: *Paid in Full (Nil) ✅*\n"
+        f"{other_block}"
         f"────────────────────────\n"
-        f"🧾 *TOTAL OUTSTANDING TO CLEAR: ₹{format_currency_inr(prior)}*\n"
+        f"🧾 *TOTAL OVERALL OUTSTANDING: ₹{format_currency_inr(total)}*\n"
         f"────────────────────────\n\n"
-        f"Kindly arrange to settle the carried-forward balance at the center office or via UPI at your earliest convenience.\n\n"
+        f"Kindly arrange to settle the outstanding balance at the center office or via UPI at your earliest convenience.\n\n"
         f"Warm Regards,\n"
         f"*{institute} Accounts*\n"
         f"{helpline_text}"

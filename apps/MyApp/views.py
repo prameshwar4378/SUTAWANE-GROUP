@@ -31,6 +31,7 @@ from django.core.paginator import Paginator
 from .models import (
     Branch, AcademicSession, Student, StudentAdmission,
     FeePlan, Installment, Payment, Expense, ExpenseCategory, ExpenseAttachment,
+    ExtraChargeCategory, StudentExtraCharge, ExtraChargePaymentAllocation,
     Course, User, SystemSetting, HealthLog, NotificationLog,
     PaymentAllocation, FeeDiscount, PreviousSessionDue, ReceiptCounter,
     RolePermission,
@@ -75,6 +76,8 @@ from .reports_export import (
     export_expense_categories_pdf,
     export_statement_excel,
     export_statement_pdf,
+    export_extra_charges_report_excel,
+    export_extra_charges_report_pdf,
 )
 from .student_ledger_service import build_student_ledger_payload
 from .student_ledger_export import export_student_ledger_pdf, export_student_ledger_excel
@@ -288,6 +291,12 @@ def _build_students_directory_rows(adm_ids, session_id):
             'fee_plan__installments',
             'fee_plan__installments__allocations__payment',
             'student__previous_dues',
+            'student__extra_charges',
+            'student__extra_charges__category',
+            'student__extra_charges__branch',
+            'student__extra_charges__session',
+            'student__admissions__branch',
+            'student__admissions__session',
             'student__admissions__fee_plan',
             'student__admissions__payments',
         )
@@ -300,9 +309,20 @@ def _build_students_directory_rows(adm_ids, session_id):
     for adm in ordered_adms:
         st = adm.student
         plan = getattr(adm, 'fee_plan', None)
-        tot_fees = plan.net_payable if plan else MONEY_ZERO
-        pd_fees = sum(p.total_amount for p in adm.payments.all() if not p.is_reversed)
-        pen_fees = max(MONEY_ZERO, tot_fees - pd_fees)
+        tuition_tot = plan.net_payable if plan else MONEY_ZERO
+        tuition_pd = sum((p.tuition_amount for p in adm.payments.all() if not p.is_reversed), MONEY_ZERO)
+        tuition_pen = max(MONEY_ZERO, tuition_tot - tuition_pd)
+
+        st_all_admissions = sorted(st.admissions.all(), key=lambda a: a.created_at, reverse=True)
+        is_latest_adm = bool(st_all_admissions and st_all_admissions[0].id == adm.id)
+        by_adm_ex, unass_ex, all_ex = _partition_student_extra_charges(st, st_all_admissions)
+        adm_ex_charges = list(by_adm_ex.get(adm.id, [])) + (list(unass_ex) if is_latest_adm else [])
+        ex_tot, ex_pd, ex_pen = _sum_extra_charges(adm_ex_charges)
+        _, _, all_ex_pending = _sum_extra_charges(all_ex)
+
+        tot_fees = tuition_tot + ex_tot
+        pd_fees = tuition_pd + ex_pd
+        pen_fees = tuition_pen + ex_pen
 
         if adm.session_id and session_id != 'ALL':
             prev_dues_list = [d for d in st.previous_dues.all() if d.current_session_id == adm.session_id]
@@ -310,11 +330,11 @@ def _build_students_directory_rows(adm_ids, session_id):
             prev_dues_list = list(st.previous_dues.all())
         prev_dues = sum((max(MONEY_ZERO, d.outstanding_amount - d.collected_amount) for d in prev_dues_list), MONEY_ZERO)
 
-        st_all_admissions = st.admissions.all()
         ov_pending = sum(
-            max(MONEY_ZERO, (a.fee_plan.net_payable if hasattr(a, 'fee_plan') and a.fee_plan else MONEY_ZERO) - sum((p.total_amount for p in a.payments.all() if not p.is_reversed), MONEY_ZERO))
-            for a in st_all_admissions
-        ) + sum((max(MONEY_ZERO, d.outstanding_amount - d.collected_amount) for d in st.previous_dues.all()), MONEY_ZERO)
+            (max(MONEY_ZERO, (a.fee_plan.net_payable if hasattr(a, 'fee_plan') and a.fee_plan else MONEY_ZERO) - sum((p.tuition_amount for p in a.payments.all() if not p.is_reversed), MONEY_ZERO))
+            for a in st_all_admissions),
+            MONEY_ZERO
+        ) + sum((max(MONEY_ZERO, d.outstanding_amount - d.collected_amount) for d in st.previous_dues.all()), MONEY_ZERO) + all_ex_pending
 
         if pen_fees <= 0 and tot_fees > 0:
             calc_fee_status = 'PAID'
@@ -327,13 +347,15 @@ def _build_students_directory_rows(adm_ids, session_id):
 
         next_due_date = None
         due_status = 'PAID'
-        if pen_fees > 0 and plan and plan.installments.all():
+        if tuition_pen > 0 and plan and plan.installments.all():
             for inst in plan.installments.all():
                 inst_paid = sum(a.allocated_amount for a in inst.allocations.all() if not a.payment.is_reversed)
                 if inst.amount_due > inst_paid:
                     next_due_date = inst.due_date
                     due_status = inst.status
                     break
+        elif ex_pen > 0:
+            due_status = 'PARTIAL' if ex_pd > 0 else 'OVERDUE'
 
         rows.append({
             'admission': adm,
@@ -341,6 +363,12 @@ def _build_students_directory_rows(adm_ids, session_id):
             'total_fees': tot_fees,
             'paid_fees': pd_fees,
             'pending_fees': pen_fees,
+            'tuition_total': tuition_tot,
+            'tuition_paid': tuition_pd,
+            'tuition_pending': tuition_pen,
+            'extra_total': ex_tot,
+            'extra_paid': ex_pd,
+            'extra_pending': ex_pen,
             'previous_dues': prev_dues,
             'overall_pending': ov_pending,
             'fee_status': calc_fee_status,
@@ -588,45 +616,875 @@ def parse_form_date(value, *, default=None):
     raise ValueError('Enter a valid date in YYYY-MM-DD or DD-MM-YYYY format.')
 
 
+def _format_extra_charge_label(charge) -> str:
+    """Return a consistent human-readable label for a StudentExtraCharge item."""
+    if not charge:
+        return 'Extra Charge'
+    cat_name = charge.category.name if getattr(charge, 'category', None) else 'Extra Charge'
+    title = (charge.title or '').strip()
+    return f"{cat_name} — {title}" if title else cat_name
+
+
+def _partition_student_extra_charges(student, admissions_list=None, charges_iter=None):
+    """
+    Partition a student's StudentExtraCharge rows deterministically across admissions
+    (matching admission_id first, then session_id) plus an unassigned bucket so every
+    charge is counted exactly once across session and lifetime totals.
+    """
+    if admissions_list is None:
+        admissions_list = list(student.admissions.select_related('branch', 'session', 'fee_plan').all()) if student else []
+    if charges_iter is None:
+        charges_iter = list(
+            student.extra_charges.select_related('category', 'admission', 'session', 'branch', 'created_by')
+            .order_by('-charge_date', '-created_at')
+        ) if student else []
+    else:
+        charges_iter = list(charges_iter)
+
+    adm_ids_set = {a.id for a in admissions_list}
+    session_to_adm = {}
+    for a in sorted(admissions_list, key=lambda x: (not x.is_active,)):
+        if a.session_id and a.session_id not in session_to_adm:
+            session_to_adm[a.session_id] = a.id
+
+    by_adm = {a.id: [] for a in admissions_list}
+    unassigned = []
+    for ch in charges_iter:
+        if ch.admission_id and ch.admission_id in adm_ids_set:
+            by_adm[ch.admission_id].append(ch)
+        elif ch.session_id and ch.session_id in session_to_adm:
+            by_adm[session_to_adm[ch.session_id]].append(ch)
+        else:
+            unassigned.append(ch)
+    return by_adm, unassigned, charges_iter
+
+
+def _sum_extra_charges(charges):
+    """Return (total_amount, total_paid, total_pending) Decimals for an iterable of StudentExtraCharge."""
+    tot = MONEY_ZERO
+    paid = MONEY_ZERO
+    pend = MONEY_ZERO
+    for ch in charges:
+        amt = ch.amount or MONEY_ZERO
+        p = ch.paid_amount or MONEY_ZERO
+        tot += amt
+        paid += p
+        pend += max(MONEY_ZERO, amt - p)
+    return tot, paid, pend
+
+
+REPORT_HEAD_CHOICES = ('COMBINED', 'TUITION', 'EXTRA')
+
+
+def normalize_report_head(raw_val, *, allow_split_combined=False):
+    """
+    Normalize report head filter values consistently across Reports Suite,
+    Day Book, User Audit, Dues Register, and Receipts History.
+    """
+    val = str(raw_val or '').strip().upper()
+    if val in ('TUITION', 'TUITION_ONLY', 'FEE_PLAN', 'INSTALLMENT'):
+        return 'TUITION'
+    if val in ('EXTRA', 'EXTRA_ONLY', 'EXTRA_CHARGE', 'EXTRA_CHARGES', 'ADDON', 'ADDONS'):
+        return 'EXTRA'
+    if allow_split_combined and val == 'MIXED':
+        return 'MIXED'
+    if val in ('COMBINED', 'ALL', ''):
+        return 'COMBINED'
+    return 'COMBINED'
+
+
+def _split_payment_by_head(payment, report_head='COMBINED'):
+    """
+    Classify a Payment into TUITION / EXTRA / COMBINED and compute head-scoped amounts
+    plus human-readable extra charge item tags from prefetched allocations.
+    """
+    total = payment.total_amount or MONEY_ZERO
+    extra_part = payment.extra_charge_amount or MONEY_ZERO
+    tuition_part = max(MONEY_ZERO, total - extra_part)
+
+    if tuition_part > MONEY_ZERO and extra_part > MONEY_ZERO:
+        head_type = 'COMBINED'
+        head_label = 'Combined (Tuition + Extra)'
+    elif extra_part > MONEY_ZERO:
+        head_type = 'EXTRA'
+        head_label = 'Extra Add-on'
+    else:
+        head_type = 'TUITION'
+        head_label = 'Tuition Fee'
+
+    alloc_labels = []
+    try:
+        for alloc in payment.extra_charge_allocations.all():
+            lbl = getattr(alloc, 'display_label', None) or (alloc.charge_label or '').strip()
+            if lbl and lbl not in alloc_labels:
+                alloc_labels.append(lbl)
+    except Exception:
+        alloc_labels = []
+    extra_items_summary = ', '.join(alloc_labels)
+    if not extra_items_summary and extra_part > MONEY_ZERO:
+        extra_items_summary = 'Extra Charge Add-on'
+
+    norm_head = normalize_report_head(report_head)
+    if norm_head == 'TUITION':
+        matches = tuition_part > MONEY_ZERO
+        eff_amt = tuition_part
+    elif norm_head == 'EXTRA':
+        matches = extra_part > MONEY_ZERO
+        eff_amt = extra_part
+    else:
+        matches = True
+        eff_amt = total
+
+    return {
+        'head_type': head_type,
+        'head_label': head_label,
+        'tuition_amount': tuition_part,
+        'extra_amount': extra_part,
+        'total_amount': total,
+        'effective_amount': eff_amt,
+        'extra_items_summary': extra_items_summary,
+        'matches_head': matches,
+    }
+
+
+def _get_scoped_extra_charges_data(
+    *,
+    branch_id='ALL',
+    session_id='ALL',
+    target_session=None,
+    status_filter='ALL',
+    category_id='ALL',
+    allowed_branch_ids=None,
+):
+    """
+    Aggregate StudentExtraCharge commitments, collections (receipted + legacy),
+    pending dues, category breakdowns, branch/standard rollups, and itemized ledger
+    rows under exact branch + session scoping.
+    """
+    qs = StudentExtraCharge.objects.select_related(
+        'student', 'admission', 'branch', 'session', 'category', 'created_by'
+    ).prefetch_related('payment_allocations__payment').order_by('-charge_date', '-created_at')
+
+    if branch_id and branch_id != 'ALL':
+        qs = qs.filter(branch_id=branch_id)
+    elif allowed_branch_ids is not None:
+        qs = qs.filter(branch_id__in=list(allowed_branch_ids))
+
+    if target_session is not None:
+        qs = qs.filter(Q(session=target_session) | Q(admission__session=target_session))
+    elif session_id and session_id != 'ALL':
+        qs = qs.filter(Q(session_id=session_id) | Q(admission__session_id=session_id))
+
+    all_charges = list(qs)
+
+    # Fallback admission standard lookup for unlinked extra charges in scope
+    unlinked_stud_ids = {ch.student_id for ch in all_charges if not ch.admission_id and ch.student_id}
+    stud_fallback_std = {}
+    if unlinked_stud_ids:
+        adm_fallback_qs = StudentAdmission.objects.filter(
+            student_id__in=unlinked_stud_ids
+        ).order_by('-is_active', '-created_at').values_list('student_id', 'session_id', 'standard')
+        for st_id, sess_id, std_val in adm_fallback_qs:
+            if std_val:
+                stud_fallback_std.setdefault((st_id, sess_id), std_val)
+                stud_fallback_std.setdefault((st_id, None), std_val)
+
+    total_billed = MONEY_ZERO
+    total_paid = MONEY_ZERO
+    total_pending = MONEY_ZERO
+    total_receipted_paid = MONEY_ZERO
+    total_legacy_paid = MONEY_ZERO
+
+    cat_map = {}
+    branch_map = {}
+    std_map = {}
+    monthly_legacy_map = {}
+    serialized_items = []
+    pending_student_ids = set()
+    all_student_ids = set()
+
+    st_filter_norm = str(status_filter or 'ALL').strip().upper()
+    cat_filter_norm = str(category_id or 'ALL').strip()
+
+    for ch in all_charges:
+        amt = ch.amount or MONEY_ZERO
+        paid = ch.paid_amount or MONEY_ZERO
+        pend = max(MONEY_ZERO, amt - paid)
+
+        active_allocs = [a for a in ch.payment_allocations.all() if a.payment and not a.payment.is_reversed]
+        alloc_paid = sum((a.allocated_amount or MONEY_ZERO for a in active_allocs), MONEY_ZERO)
+        legacy_paid = max(MONEY_ZERO, paid - alloc_paid)
+
+        total_billed += amt
+        total_paid += paid
+        total_pending += pend
+        total_receipted_paid += min(paid, alloc_paid)
+        total_legacy_paid += legacy_paid
+        all_student_ids.add(ch.student_id)
+        if pend > MONEY_ZERO:
+            pending_student_ids.add(ch.student_id)
+
+        # Category rollup (full scoped dataset so category KPIs stay true)
+        c_id = str(ch.category_id or 'uncategorized')
+        c_name = ch.category.name if ch.category else 'Other'
+        if c_id not in cat_map:
+            cat_map[c_id] = {
+                'categoryId': c_id,
+                'categoryName': c_name,
+                'itemCount': 0,
+                'studentIds': set(),
+                'billedAmount': MONEY_ZERO,
+                'paidAmount': MONEY_ZERO,
+                'pendingAmount': MONEY_ZERO,
+            }
+        cat_map[c_id]['itemCount'] += 1
+        cat_map[c_id]['studentIds'].add(ch.student_id)
+        cat_map[c_id]['billedAmount'] += amt
+        cat_map[c_id]['paidAmount'] += paid
+        cat_map[c_id]['pendingAmount'] += pend
+
+        # Branch rollup
+        b_id = ch.branch_id
+        if b_id not in branch_map:
+            branch_map[b_id] = {
+                'billed': MONEY_ZERO, 'paid': MONEY_ZERO, 'pending': MONEY_ZERO,
+                'receipted_paid': MONEY_ZERO, 'legacy_paid': MONEY_ZERO, 'count': 0,
+            }
+        branch_map[b_id]['billed'] += amt
+        branch_map[b_id]['paid'] += paid
+        branch_map[b_id]['pending'] += pend
+        branch_map[b_id]['receipted_paid'] += min(paid, alloc_paid)
+        branch_map[b_id]['legacy_paid'] += legacy_paid
+        branch_map[b_id]['count'] += 1
+
+        # Standard / Course rollup
+        std_val = (
+            ch.admission.standard
+            if ch.admission and ch.admission.standard
+            else (
+                stud_fallback_std.get((ch.student_id, ch.session_id))
+                or stud_fallback_std.get((ch.student_id, None))
+                or 'General / Add-on'
+            )
+        )
+        if std_val not in std_map:
+            std_map[std_val] = {
+                'billed': MONEY_ZERO, 'paid': MONEY_ZERO, 'pending': MONEY_ZERO,
+                'receipted_paid': MONEY_ZERO, 'legacy_paid': MONEY_ZERO, 'count': 0,
+            }
+        std_map[std_val]['billed'] += amt
+        std_map[std_val]['paid'] += paid
+        std_map[std_val]['pending'] += pend
+        std_map[std_val]['receipted_paid'] += min(paid, alloc_paid)
+        std_map[std_val]['legacy_paid'] += legacy_paid
+        std_map[std_val]['count'] += 1
+
+        if legacy_paid > MONEY_ZERO and ch.charge_date:
+            ch_dt = timezone.localtime(ch.charge_date) if timezone.is_aware(ch.charge_date) else ch.charge_date
+            mk = f"{ch_dt.year}-{ch_dt.month:02d}"
+            monthly_legacy_map[mk] = monthly_legacy_map.get(mk, MONEY_ZERO) + legacy_paid
+
+        # Apply item-level filters for itemized table display/export
+        if cat_filter_norm and cat_filter_norm != 'ALL' and c_id != cat_filter_norm:
+            continue
+        if st_filter_norm == 'PENDING' and pend <= MONEY_ZERO:
+            continue
+        if st_filter_norm == 'PAID' and pend > MONEY_ZERO:
+            continue
+
+        sess_name = (
+            ch.admission.session.name if ch.admission and ch.admission.session
+            else (ch.session.name if ch.session else 'General')
+        )
+        receipt_nums = []
+        seen_r = set()
+        for a in active_allocs:
+            if a.payment and a.payment.receipt_number and a.payment.receipt_number not in seen_r:
+                seen_r.add(a.payment.receipt_number)
+                receipt_nums.append(a.payment.receipt_number)
+
+        local_ch_dt = timezone.localtime(ch.charge_date) if (ch.charge_date and timezone.is_aware(ch.charge_date)) else ch.charge_date
+        serialized_items.append({
+            'id': ch.id,
+            'student_id': ch.student_id,
+            'student_name': ch.student.full_name if ch.student else '—',
+            'student_code': ch.student.student_code if ch.student else '—',
+            'roll_number': ch.admission.roll_number if ch.admission and ch.admission.roll_number else '—',
+            'standard': std_val,
+            'branch_name': ch.branch.name if ch.branch else '—',
+            'session_name': sess_name,
+            'admission_id': ch.admission_id or '',
+            'category_id': c_id,
+            'category_name': c_name,
+            'title': (ch.title or '').strip(),
+            'label': _format_extra_charge_label(ch),
+            'amount': amt,
+            'paid_amount': paid,
+            'balance_remaining': pend,
+            'status': ch.status,
+            'charge_date': local_ch_dt,
+            'charge_date_display': local_ch_dt.strftime('%d %b %Y') if local_ch_dt else '—',
+            'receipt_numbers': ', '.join(receipt_nums),
+            'created_by': ch.created_by.name if ch.created_by else 'Staff',
+        })
+
+    category_breakdown = []
+    for c_info in cat_map.values():
+        b_amt = c_info['billedAmount']
+        p_amt = c_info['paidAmount']
+        rate = round((float(p_amt) / float(b_amt) * 100), 1) if b_amt > MONEY_ZERO else 0.0
+        category_breakdown.append({
+            'categoryId': c_info['categoryId'],
+            'categoryName': c_info['categoryName'],
+            'itemCount': c_info['itemCount'],
+            'studentCount': len(c_info['studentIds']),
+            'billedAmount': b_amt,
+            'paidAmount': p_amt,
+            'pendingAmount': c_info['pendingAmount'],
+            'recoveryRate': rate,
+        })
+    category_breakdown.sort(key=lambda x: (x['billedAmount'], x['itemCount']), reverse=True)
+
+    recovery_rate = round((float(total_paid) / float(total_billed) * 100), 1) if total_billed > MONEY_ZERO else 0.0
+    filtered_billed = sum((x['amount'] for x in serialized_items), MONEY_ZERO)
+    filtered_paid = sum((x['paid_amount'] for x in serialized_items), MONEY_ZERO)
+    filtered_pending = sum((x['balance_remaining'] for x in serialized_items), MONEY_ZERO)
+
+    return {
+        'summary': {
+            'totalBilled': total_billed,
+            'totalPaid': total_paid,
+            'totalPending': total_pending,
+            'receiptedPaid': total_receipted_paid,
+            'legacyPaid': total_legacy_paid,
+            'recoveryRate': recovery_rate,
+            'totalItems': len(all_charges),
+            'totalStudents': len(all_student_ids),
+            'pendingStudents': len(pending_student_ids),
+            'categoryCount': len(category_breakdown),
+            'filteredCount': len(serialized_items),
+            'filteredBilled': filtered_billed,
+            'filteredPaid': filtered_paid,
+            'filteredPending': filtered_pending,
+        },
+        'categoryBreakdown': category_breakdown,
+        'branchMap': branch_map,
+        'standardMap': std_map,
+        'monthlyLegacyMap': monthly_legacy_map,
+        'items': serialized_items,
+    }
+
+
+def _build_student_profile_financials(student, current_adm=None, admissions_list=None, scope_s_id='ALL'):
+    """
+    Single source of truth for student profile financials integrating tuition FeePlans,
+    PreviousSessionDue balances, and StudentExtraCharge add-ons.
+    Mutates enrichment attributes onto each admission in admissions_list and returns
+    a structured dictionary with fee_summary, previous_dues, all_previous_dues,
+    unassigned_extra_charges, and current_extra_charges.
+    """
+    if admissions_list is None:
+        admissions_list = list(
+            student.admissions.select_related('branch', 'session', 'fee_plan')
+            .prefetch_related('payments', 'fee_plan__installments', 'fee_plan__installments__allocations__payment')
+            .order_by('-created_at')
+        )
+
+    by_adm, unassigned_charges, all_charges = _partition_student_extra_charges(student, admissions_list)
+
+    for idx, adm in enumerate(admissions_list):
+        fp = getattr(adm, 'fee_plan', None)
+        adm_tuition_payable = fp.net_payable if fp and fp.net_payable else MONEY_ZERO
+        adm_payments = [p for p in adm.payments.all() if not p.is_reversed]
+        adm_tuition_paid = sum((p.tuition_amount for p in adm_payments), MONEY_ZERO)
+        adm_tuition_pending = max(MONEY_ZERO, adm_tuition_payable - adm_tuition_paid)
+
+        ex_charges = by_adm.get(adm.id, [])
+        ex_tot, ex_paid, ex_pend = _sum_extra_charges(ex_charges)
+
+        adm.adm_tuition_payable = adm_tuition_payable
+        adm.adm_tuition_paid = adm_tuition_paid
+        adm.adm_tuition_pending = adm_tuition_pending
+        adm.adm_extra_total = ex_tot
+        adm.adm_extra_paid = ex_paid
+        adm.adm_extra_pending = ex_pend
+        adm.adm_extra_charges = ex_charges
+
+        adm.adm_payable = adm_tuition_payable + ex_tot
+        adm.adm_total = adm.adm_payable
+        adm.adm_paid = adm_tuition_paid + ex_paid
+        adm.adm_pending = adm_tuition_pending + ex_pend
+        adm.adm_is_cleared = (adm.adm_pending <= MONEY_ZERO and adm.adm_payable > MONEY_ZERO)
+        adm.is_selected = bool(current_adm and adm.id == current_adm.id)
+        adm.is_latest = (idx == 0)
+
+    unassigned_tot, unassigned_paid, unassigned_pend = _sum_extra_charges(unassigned_charges)
+    all_ex_tot, all_ex_paid, all_ex_pend = _sum_extra_charges(all_charges)
+
+    current_adm_enriched = (
+        next((a for a in admissions_list if current_adm and a.id == current_adm.id), None)
+        if current_adm else None
+    )
+    if current_adm and current_adm_enriched:
+        for attr in (
+            'adm_tuition_payable', 'adm_tuition_paid', 'adm_tuition_pending',
+            'adm_extra_total', 'adm_extra_paid', 'adm_extra_pending', 'adm_extra_charges',
+            'adm_payable', 'adm_total', 'adm_paid', 'adm_pending', 'adm_is_cleared',
+            'is_selected', 'is_latest',
+        ):
+            setattr(current_adm, attr, getattr(current_adm_enriched, attr))
+
+    adm_source = current_adm_enriched or current_adm
+    fee_plan = getattr(adm_source, 'fee_plan', None) if adm_source else None
+    if current_adm_enriched:
+        total_fees = fee_plan.total_fees if fee_plan else MONEY_ZERO
+        total_discount = fee_plan.total_discount if fee_plan else MONEY_ZERO
+        net_payable = fee_plan.net_payable if fee_plan else MONEY_ZERO
+        tuition_paid = current_adm_enriched.adm_tuition_paid
+        tuition_pending = current_adm_enriched.adm_tuition_pending
+        session_extra_total = current_adm_enriched.adm_extra_total
+        session_extra_paid = current_adm_enriched.adm_extra_paid
+        session_extra_pending = current_adm_enriched.adm_extra_pending
+        current_extra_charges = list(current_adm_enriched.adm_extra_charges)
+    elif current_adm:
+        total_fees = fee_plan.total_fees if fee_plan else MONEY_ZERO
+        total_discount = fee_plan.total_discount if fee_plan else MONEY_ZERO
+        net_payable = fee_plan.net_payable if fee_plan else MONEY_ZERO
+        tuition_paid = sum((p.tuition_amount for p in current_adm.payments.all() if not p.is_reversed), MONEY_ZERO)
+        tuition_pending = max(MONEY_ZERO, net_payable - tuition_paid)
+        ex_charges = by_adm.get(current_adm.id, [])
+        session_extra_total, session_extra_paid, session_extra_pending = _sum_extra_charges(ex_charges)
+        current_extra_charges = list(ex_charges)
+    else:
+        total_fees = MONEY_ZERO
+        total_discount = MONEY_ZERO
+        net_payable = MONEY_ZERO
+        tuition_paid = MONEY_ZERO
+        tuition_pending = MONEY_ZERO
+        session_extra_total = unassigned_tot
+        session_extra_paid = unassigned_paid
+        session_extra_pending = unassigned_pend
+        current_extra_charges = list(unassigned_charges)
+
+    net_session_fees = net_payable + session_extra_total
+    total_paid = tuition_paid + session_extra_paid
+    session_pending = tuition_pending + session_extra_pending
+
+    all_previous_dues = list(student.previous_dues.select_related('original_session', 'current_session'))
+    all_prev_total = sum((d.outstanding_amount for d in all_previous_dues), MONEY_ZERO)
+    all_prev_collected = sum((d.collected_amount for d in all_previous_dues), MONEY_ZERO)
+    all_previous_dues_pending = sum(
+        (max(MONEY_ZERO, d.outstanding_amount - d.collected_amount) for d in all_previous_dues),
+        MONEY_ZERO,
+    )
+
+    lifetime_total_fees = sum((adm.adm_payable for adm in admissions_list), MONEY_ZERO) + unassigned_tot + all_prev_total
+    lifetime_paid_fees = sum((adm.adm_paid for adm in admissions_list), MONEY_ZERO) + unassigned_paid + all_prev_collected
+    lifetime_pending_fees = sum((adm.adm_pending for adm in admissions_list), MONEY_ZERO) + unassigned_pend + all_previous_dues_pending
+    overall_pending = lifetime_pending_fees
+
+    previous_due_session_id = current_adm.session_id if current_adm else scope_s_id
+    if previous_due_session_id and previous_due_session_id != 'ALL':
+        previous_dues = [d for d in all_previous_dues if d.current_session_id == previous_due_session_id]
+    else:
+        previous_dues = list(all_previous_dues)
+    previous_dues_pending = sum(
+        (max(MONEY_ZERO, d.outstanding_amount - d.collected_amount) for d in previous_dues),
+        MONEY_ZERO,
+    )
+
+    other_sessions_pending = max(MONEY_ZERO, overall_pending - session_pending)
+
+    paid_percentage = (
+        round(min(100.0, float(total_paid) / float(net_session_fees) * 100), 1)
+        if net_session_fees and float(net_session_fees) > 0
+        else (100.0 if total_paid and float(total_paid) > 0 else 0.0)
+    )
+    pending_percentage = round(max(0.0, 100.0 - float(paid_percentage)), 1)
+
+    overall_paid_percentage = (
+        round(min(100.0, float(lifetime_paid_fees) / float(lifetime_total_fees) * 100), 1)
+        if lifetime_total_fees and float(lifetime_total_fees) > 0
+        else (100.0 if lifetime_paid_fees and float(lifetime_paid_fees) > 0 else 0.0)
+    )
+    overall_pending_percentage = round(max(0.0, 100.0 - float(overall_paid_percentage)), 1)
+
+    fee_summary = {
+        'total_fees': total_fees,
+        'total_discount': total_discount,
+        'net_payable': net_payable,
+        'net_session_fees': net_session_fees,
+        'tuition_paid': tuition_paid,
+        'tuition_pending': tuition_pending,
+        'session_extra_total': session_extra_total,
+        'session_extra_paid': session_extra_paid,
+        'session_extra_pending': session_extra_pending,
+        'unassigned_extra_total': unassigned_tot,
+        'unassigned_extra_paid': unassigned_paid,
+        'unassigned_extra_pending': unassigned_pend,
+        'all_extra_total': all_ex_tot,
+        'all_extra_paid': all_ex_paid,
+        'all_extra_pending': all_ex_pend,
+        'total_paid': total_paid,
+        'paid_fees': total_paid,
+        'session_pending': session_pending,
+        'pending_fees': session_pending,
+        'other_sessions_pending': other_sessions_pending,
+        'previous_dues_pending': previous_dues_pending,
+        'all_previous_dues_pending': all_previous_dues_pending,
+        'overall_pending': overall_pending,
+        'lifetime_total_fees': lifetime_total_fees,
+        'lifetime_paid_fees': lifetime_paid_fees,
+        'lifetime_pending_fees': lifetime_pending_fees,
+        'paid_percentage': paid_percentage,
+        'pending_percentage': pending_percentage,
+        'overall_paid_percentage': overall_paid_percentage,
+        'overall_pending_percentage': overall_pending_percentage,
+    }
+    return {
+        'fee_summary': fee_summary,
+        'previous_dues': previous_dues,
+        'all_previous_dues': all_previous_dues,
+        'current_extra_charges': current_extra_charges,
+        'unassigned_extra_charges': unassigned_charges,
+        'all_extra_charges': all_charges,
+    }
+
+
+def _record_admission_and_extra_payment(
+    *,
+    student,
+    target_adm,
+    amount,
+    payment_mode,
+    parsed_payment_date,
+    reference_number,
+    notes,
+    next_due_datetime,
+    current_user,
+    payment_scope='COMBINED',
+    extra_charge_id=None,
+    allow_duplicate=True,
+):
+    """
+    Atomically record an official fee payment receipt covering Tuition Installments,
+    Extra Charges & Add-ons, or a Combined settlement for a student admission.
+    Returns (payment, remaining_session_after).
+    """
+    scope = str(payment_scope or 'COMBINED').strip().upper()
+    if scope not in ('COMBINED', 'TUITION', 'EXTRA_CHARGE'):
+        scope = 'COMBINED'
+    extra_charge_id = str(extra_charge_id or '').strip() or None
+
+    with transaction.atomic():
+        if target_adm:
+            target_adm = StudentAdmission.objects.select_for_update().get(id=target_adm.id)
+            fee_plan = FeePlan.objects.select_for_update().filter(admission=target_adm).first()
+            net_payable = (fee_plan.net_payable if fee_plan else MONEY_ZERO).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+            already_tuition_paid = sum((p.tuition_amount for p in target_adm.payments.filter(is_reversed=False)), MONEY_ZERO)
+            tuition_pending = max(MONEY_ZERO, (net_payable - already_tuition_paid).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP))
+        else:
+            fee_plan = None
+            net_payable = MONEY_ZERO
+            tuition_pending = MONEY_ZERO
+
+        if not allow_duplicate:
+            five_mins_ago = timezone.now() - timedelta(minutes=5)
+            dup = Payment.objects.filter(
+                student=student,
+                total_amount=amount,
+                payment_mode=payment_mode,
+                created_at__gte=five_mins_ago,
+                is_reversed=False,
+            ).first()
+            if dup:
+                raise _ValidationAbort(('DUP', dup.receipt_number))
+
+        admissions_all = list(student.admissions.all())
+        by_adm_map, unassigned_charges, _ = _partition_student_extra_charges(student, admissions_all)
+        adm_charges = by_adm_map.get(target_adm.id, []) if target_adm else []
+        is_restricted_mgr = bool(
+            current_user and current_user.is_branch_manager
+            and has_permission(current_user, 'restricted_to_assigned_branch')
+        )
+        scoped_unassigned = [
+            c for c in unassigned_charges
+            if not is_restricted_mgr or is_user_authorized_for_branch(current_user, c.branch_id)
+        ]
+        eligible_charges = list(adm_charges) + scoped_unassigned
+
+        if scope == 'EXTRA_CHARGE' and extra_charge_id:
+            locked_ch = StudentExtraCharge.objects.select_for_update().select_related(
+                'category', 'admission', 'session', 'branch'
+            ).filter(id=extra_charge_id, student=student).first()
+            if not locked_ch:
+                raise _ValidationAbort("Selected extra charge record was not found for this student.")
+            if not is_user_authorized_for_branch(current_user, locked_ch.branch_id):
+                raise _ValidationAbort("Access Denied: You cannot collect extra charges outside your assigned branch.")
+            if target_adm and locked_ch.admission_id and locked_ch.admission_id != target_adm.id:
+                raise _ValidationAbort("Selected extra charge belongs to a different enrollment session/branch.")
+            extra_targets = [locked_ch]
+        elif scope in ('COMBINED', 'EXTRA_CHARGE'):
+            eligible_ids = [c.id for c in eligible_charges if c.balance_remaining > MONEY_ZERO]
+            if eligible_ids:
+                extra_targets = list(
+                    StudentExtraCharge.objects.select_for_update().select_related(
+                        'category', 'admission', 'session', 'branch'
+                    ).filter(id__in=eligible_ids).order_by('charge_date', 'created_at')
+                )
+            else:
+                extra_targets = []
+        else:
+            extra_targets = []
+
+        extra_pending_scope = sum((ch.balance_remaining for ch in extra_targets), MONEY_ZERO).quantize(
+            MONEY_QUANTUM, rounding=ROUND_HALF_UP
+        )
+        all_session_extra_pending = sum(
+            (ch.balance_remaining for ch in adm_charges), MONEY_ZERO
+        ).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+
+        if scope == 'TUITION':
+            max_payable = tuition_pending
+            scope_label = f"tuition due for {target_adm.session.name}" if target_adm and target_adm.session else "tuition due"
+        elif scope == 'EXTRA_CHARGE':
+            max_payable = extra_pending_scope
+            if extra_charge_id and extra_targets:
+                scope_label = f"extra charge '{_format_extra_charge_label(extra_targets[0])}'"
+            else:
+                scope_label = "pending extra charges"
+        else:
+            max_payable = (tuition_pending + extra_pending_scope).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+            scope_label = f"session balance due for {target_adm.session.name}" if target_adm and target_adm.session else "session balance due"
+
+        if max_payable <= MONEY_ZERO:
+            raise _ValidationAbort(f"There is no remaining balance on {scope_label}.")
+        if amount > max_payable:
+            raise _ValidationAbort(
+                f"Payment amount (₹{amount:,.0f}) exceeds remaining {scope_label} (₹{max_payable:,.0f}). Overpayment is prevented."
+            )
+
+        if scope == 'TUITION':
+            tuition_to_allocate = amount
+            extra_to_allocate = MONEY_ZERO
+        elif scope == 'EXTRA_CHARGE':
+            tuition_to_allocate = MONEY_ZERO
+            extra_to_allocate = amount
+        else:
+            tuition_to_allocate = min(amount, tuition_pending).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+            extra_to_allocate = (amount - tuition_to_allocate).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+
+        if scope == 'EXTRA_CHARGE' and extra_charge_id and extra_targets:
+            ch0 = extra_targets[0]
+            pay_adm = ch0.admission or target_adm
+            pay_branch = ch0.branch or (pay_adm.branch if pay_adm else Branch.objects.filter(is_active=True).first())
+            pay_session = ch0.session or (pay_adm.session if pay_adm else AcademicSession.objects.filter(is_current=True, isActive=True).first())
+        else:
+            pay_adm = target_adm
+            pay_branch = target_adm.branch if target_adm else Branch.objects.filter(is_active=True).first()
+            pay_session = target_adm.session if target_adm else AcademicSession.objects.filter(is_current=True, isActive=True).first()
+
+        if tuition_to_allocate > MONEY_ZERO and fee_plan:
+            if fee_plan.installments.count() == 0:
+                Installment.objects.create(
+                    fee_plan=fee_plan,
+                    installment_no=1,
+                    label='Session Fee',
+                    due_date=timezone.now(),
+                    amount_due=net_payable,
+                )
+            installment_capacity = sum(
+                max(
+                    MONEY_ZERO,
+                    inst.amount_due - sum(
+                        (a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)),
+                        MONEY_ZERO,
+                    ),
+                )
+                for inst in fee_plan.installments.select_for_update().all()
+            )
+            if tuition_to_allocate > installment_capacity:
+                last_inst = fee_plan.installments.order_by('installment_no').last()
+                if last_inst:
+                    last_inst.amount_due += (tuition_to_allocate - installment_capacity)
+                    last_inst.save(update_fields=['amount_due'])
+
+        receipt_no = generate_sequential_receipt_number(pay_branch, pay_session)
+        payment = Payment.objects.create(
+            student=student,
+            branch=pay_branch,
+            session=pay_session,
+            admission=pay_adm,
+            receipt_number=receipt_no,
+            total_amount=amount,
+            extra_charge_amount=extra_to_allocate,
+            payment_mode=payment_mode,
+            payment_date=parsed_payment_date,
+            reference_number=reference_number,
+            notes=notes,
+            received_by=current_user,
+            created_by=current_user,
+        )
+
+        # Allocate tuition portion across installments using FIFO
+        if tuition_to_allocate > MONEY_ZERO and fee_plan:
+            remaining_tuition = tuition_to_allocate
+            for inst in fee_plan.installments.select_for_update().all().order_by('installment_no'):
+                if remaining_tuition <= MONEY_ZERO:
+                    break
+                inst_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
+                needed = max(MONEY_ZERO, inst.amount_due - inst_paid)
+                if needed > MONEY_ZERO:
+                    alloc_now = min(remaining_tuition, needed)
+                    PaymentAllocation.objects.create(
+                        payment=payment,
+                        installment=inst,
+                        allocated_amount=alloc_now,
+                    )
+                    remaining_tuition -= alloc_now
+
+            if remaining_tuition > MONEY_ZERO:
+                last_inst = fee_plan.installments.order_by('installment_no').last()
+                if last_inst:
+                    last_inst.amount_due += remaining_tuition
+                    last_inst.save(update_fields=['amount_due'])
+                    PaymentAllocation.objects.create(
+                        payment=payment,
+                        installment=last_inst,
+                        allocated_amount=remaining_tuition,
+                    )
+
+            if next_due_datetime and (tuition_pending - tuition_to_allocate) > MONEY_ZERO:
+                for inst in fee_plan.installments.all().order_by('installment_no'):
+                    inst_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
+                    if inst.amount_due > inst_paid:
+                        inst.due_date = next_due_datetime
+                        inst.save()
+                        break
+
+        # Allocate extra charge portion across targeted extra charges (FIFO)
+        extra_in_session_allocated = MONEY_ZERO
+        if extra_to_allocate > MONEY_ZERO:
+            adm_charge_ids = {c.id for c in adm_charges}
+            rem_extra = extra_to_allocate
+            for ch in extra_targets:
+                if rem_extra <= MONEY_ZERO:
+                    break
+                needed = ch.balance_remaining
+                if needed > MONEY_ZERO:
+                    alloc_now = min(rem_extra, needed)
+                    ExtraChargePaymentAllocation.objects.create(
+                        payment=payment,
+                        extra_charge=ch,
+                        charge_label=_format_extra_charge_label(ch),
+                        allocated_amount=alloc_now,
+                    )
+                    ch.paid_amount = (ch.paid_amount or MONEY_ZERO) + alloc_now
+                    ch.payment_mode = payment_mode
+                    ch.sync_status()
+                    ch.save()
+                    if ch.id in adm_charge_ids:
+                        extra_in_session_allocated += alloc_now
+                    rem_extra -= alloc_now
+
+        tuition_rem_after = max(MONEY_ZERO, tuition_pending - tuition_to_allocate)
+        extra_rem_after = max(MONEY_ZERO, all_session_extra_pending - extra_in_session_allocated)
+        remaining_session_after = (tuition_rem_after + extra_rem_after).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+
+    return payment, remaining_session_after
+
+
+def _reverse_payment_atomically(payment_id, current_user, refund_mode, reversal_reason, student_id=None):
+    """
+    Atomically reverse/refund a Payment receipt and roll back PreviousSessionDue
+    and StudentExtraCharge paid balances linked via ExtraChargePaymentAllocation.
+    """
+    refund_mode = str(refund_mode or 'CASH').strip().upper()
+    if refund_mode not in VALID_PAYMENT_MODES:
+        refund_mode = 'CASH'
+    formatted_reason = f"[REFUND via {refund_mode}] {reversal_reason or 'Fee refund requested'}"
+
+    with transaction.atomic():
+        lookup = {'id': payment_id}
+        if student_id:
+            lookup['student_id'] = student_id
+        locked_payment = Payment.objects.select_for_update().get(**lookup)
+        if locked_payment.is_reversed:
+            raise _ValidationAbort(f"Receipt #{locked_payment.receipt_number} has already been refunded/reversed.")
+
+        locked_payment.is_reversed = True
+        locked_payment.reversal_reason = formatted_reason
+        locked_payment.reversed_at = timezone.now()
+        locked_payment.reversed_by = current_user
+        locked_payment.updated_by = current_user
+        locked_payment.save()
+
+        if locked_payment.previous_due_id:
+            pd = PreviousSessionDue.objects.select_for_update().get(id=locked_payment.previous_due_id)
+            pd.collected_amount = max(MONEY_ZERO, pd.collected_amount - locked_payment.total_amount)
+            pd.save()
+
+        for ex_alloc in locked_payment.extra_charge_allocations.select_related('extra_charge').all():
+            if ex_alloc.extra_charge_id:
+                locked_ch = StudentExtraCharge.objects.select_for_update().filter(id=ex_alloc.extra_charge_id).first()
+                if locked_ch:
+                    locked_ch.paid_amount = max(
+                        MONEY_ZERO,
+                        (locked_ch.paid_amount or MONEY_ZERO) - (ex_alloc.allocated_amount or MONEY_ZERO),
+                    )
+                    locked_ch.sync_status()
+                    locked_ch.save()
+
+    invalidate_financial_cache()
+    invalidate_student_cache(locked_payment.student_id)
+    return locked_payment
+
+
 def get_payment_point_in_time_balance(payment, admission_payments=None):
     """
-    Computes the remaining due balance for an admission or previous due
-    as of the point in time this payment receipt was recorded.
+    Computes the remaining due balance for an admission (tuition + extra charges) or
+    previous due as of the point in time this payment receipt was recorded.
     Ensures historical reprints accurately reflect the ledger balance at the time of issue,
-    rather than being distorted by subsequent payments.
+    rather than being distorted by subsequent payments or charges.
     """
-    remaining_balance = MONEY_ZERO
-    if payment.admission and hasattr(payment.admission, 'fee_plan'):
-        tot = payment.admission.fee_plan.net_payable
-        if admission_payments is not None:
-            prior_payments = [
-                x for x in admission_payments
-                if not x.is_reversed and x.id != payment.id and (
-                    x.payment_date < payment.payment_date or
-                    (x.payment_date == payment.payment_date and x.created_at < payment.created_at) or
-                    (x.payment_date == payment.payment_date and x.created_at == payment.created_at and str(x.id) < str(payment.id))
-                )
-            ]
-            prior_paid = sum((x.total_amount for x in prior_payments), MONEY_ZERO)
-        else:
-            prior_filter = (
-                Q(payment_date__lt=payment.payment_date) |
-                Q(payment_date=payment.payment_date, created_at__lt=payment.created_at) |
-                Q(payment_date=payment.payment_date, created_at=payment.created_at, id__lt=payment.id)
+    def _is_prior_payment(x):
+        return (
+            x.payment_date < payment.payment_date
+            or (x.payment_date == payment.payment_date and x.created_at < payment.created_at)
+            or (x.payment_date == payment.payment_date and x.created_at == payment.created_at and str(x.id) < str(payment.id))
+        )
+
+    def _compute_extra_charges_rem(charges_qs):
+        extra_rem = MONEY_ZERO
+        allocated_ids = set(
+            payment.extra_charge_allocations.exclude(extra_charge_id__isnull=True).values_list('extra_charge_id', flat=True)
+        )
+        for ch in charges_qs:
+            if not (ch.id in allocated_ids or (ch.created_at and payment.created_at and ch.created_at <= payment.created_at)):
+                continue
+            ch_amt = ch.amount or MONEY_ZERO
+            all_allocs = list(ch.payment_allocations.select_related('payment').filter(payment__is_reversed=False))
+            total_receipted_paid = sum((a.allocated_amount or MONEY_ZERO for a in all_allocs), MONEY_ZERO)
+            unreceipted_baseline = max(MONEY_ZERO, (ch.paid_amount or MONEY_ZERO) - total_receipted_paid)
+            paid_via_receipts_as_of = sum(
+                (
+                    a.allocated_amount or MONEY_ZERO
+                    for a in all_allocs
+                    if (a.payment_id == payment.id and not payment.is_reversed) or _is_prior_payment(a.payment)
+                ),
+                MONEY_ZERO,
             )
-            prior_paid = payment.admission.payments.filter(
-                is_reversed=False
-            ).filter(prior_filter).aggregate(tot=Sum('total_amount'))['tot'] or MONEY_ZERO
+            ch_paid_as_of = min(ch_amt, unreceipted_baseline + paid_via_receipts_as_of)
+            extra_rem += max(MONEY_ZERO, ch_amt - ch_paid_as_of)
+        return extra_rem
 
-        cumulative_paid = prior_paid + (payment.total_amount if not payment.is_reversed else MONEY_ZERO)
-        remaining_balance = max(MONEY_ZERO, tot - cumulative_paid)
-
-    elif payment.previous_due:
+    remaining_balance = MONEY_ZERO
+    if payment.previous_due:
         pd = payment.previous_due
         prior_filter = (
-            Q(payment_date__lt=payment.payment_date) |
-            Q(payment_date=payment.payment_date, created_at__lt=payment.created_at) |
-            Q(payment_date=payment.payment_date, created_at=payment.created_at, id__lt=payment.id)
+            Q(payment_date__lt=payment.payment_date)
+            | Q(payment_date=payment.payment_date, created_at__lt=payment.created_at)
+            | Q(payment_date=payment.payment_date, created_at=payment.created_at, id__lt=payment.id)
         )
         prior_paid = pd.payments.filter(
             is_reversed=False
@@ -635,7 +1493,131 @@ def get_payment_point_in_time_balance(payment, admission_payments=None):
         cumulative_paid = prior_paid + (payment.total_amount if not payment.is_reversed else MONEY_ZERO)
         remaining_balance = max(MONEY_ZERO, pd.outstanding_amount - cumulative_paid)
 
+    elif payment.admission:
+        tot = payment.admission.fee_plan.net_payable if hasattr(payment.admission, 'fee_plan') and payment.admission.fee_plan else MONEY_ZERO
+        if admission_payments is not None:
+            prior_payments = [
+                x for x in admission_payments
+                if not x.is_reversed and x.id != payment.id and _is_prior_payment(x)
+            ]
+            prior_paid = sum((x.tuition_amount for x in prior_payments), MONEY_ZERO)
+        else:
+            prior_filter = (
+                Q(payment_date__lt=payment.payment_date)
+                | Q(payment_date=payment.payment_date, created_at__lt=payment.created_at)
+                | Q(payment_date=payment.payment_date, created_at=payment.created_at, id__lt=payment.id)
+            )
+            prior_paid = payment.admission.payments.filter(
+                is_reversed=False
+            ).filter(prior_filter).aggregate(
+                tot=Coalesce(
+                    Sum(F('total_amount') - F('extra_charge_amount')),
+                    Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)),
+                )
+            )['tot'] or MONEY_ZERO
+
+        curr_tuition = payment.tuition_amount if not payment.is_reversed else MONEY_ZERO
+        tuition_remaining = max(MONEY_ZERO, tot - (prior_paid + curr_tuition))
+
+        allocated_ids = list(
+            payment.extra_charge_allocations.exclude(extra_charge_id__isnull=True).values_list('extra_charge_id', flat=True)
+        )
+        adm_extra_qs = StudentExtraCharge.objects.filter(student=payment.student).filter(
+            Q(admission=payment.admission)
+            | Q(admission__isnull=True, session=payment.admission.session)
+            | Q(id__in=allocated_ids)
+        ).prefetch_related('payment_allocations__payment')
+        extra_remaining = _compute_extra_charges_rem(adm_extra_qs)
+        remaining_balance = tuition_remaining + extra_remaining
+
+    elif payment.extra_charge_allocations.exists():
+        allocated_ids = list(
+            payment.extra_charge_allocations.exclude(extra_charge_id__isnull=True).values_list('extra_charge_id', flat=True)
+        )
+        unlinked_qs = StudentExtraCharge.objects.filter(student=payment.student).filter(
+            Q(id__in=allocated_ids) | Q(admission__isnull=True)
+        ).prefetch_related('payment_allocations__payment')
+        remaining_balance = _compute_extra_charges_rem(unlinked_qs)
+
     return remaining_balance
+
+
+def get_student_multi_session_dues_breakdown(
+    student,
+    *,
+    exclude_admission_id=None,
+    exclude_previous_due_id=None,
+    current_balance=MONEY_ZERO,
+    include_unassigned_extra=True,
+):
+    """
+    Compute pending fees across all other active admissions, StudentExtraCharge add-ons,
+    and carried-forward PreviousSessionDue records for a student so WhatsApp receipts and
+    reminders clearly show both current-session dues and other-session / overall dues.
+    Returns (other_sessions_dues, other_sessions_total, overall_pending).
+    """
+    if not student:
+        try:
+            curr = Decimal(str(current_balance or 0))
+        except Exception:
+            curr = MONEY_ZERO
+        return [], MONEY_ZERO, max(MONEY_ZERO, curr)
+
+    other_dues = []
+    other_total = MONEY_ZERO
+
+    admissions_iter = list(student.admissions.all())
+    by_adm, unassigned_extra, _ = _partition_student_extra_charges(student, admissions_iter)
+
+    for adm in admissions_iter:
+        if not adm.is_active:
+            continue
+        if exclude_admission_id and str(adm.id) == str(exclude_admission_id):
+            continue
+        fp = getattr(adm, 'fee_plan', None)
+        net_f = fp.net_payable if fp else MONEY_ZERO
+        paid_f = sum((p.tuition_amount for p in adm.payments.all() if not p.is_reversed), MONEY_ZERO)
+        tuition_pend = max(MONEY_ZERO, net_f - paid_f)
+        _, _, ex_pend = _sum_extra_charges(by_adm.get(adm.id, []))
+        pend = tuition_pend + ex_pend
+        if pend > MONEY_ZERO:
+            sess_name = adm.session.name if adm.session else 'Other Session'
+            other_dues.append({
+                'session_name': sess_name,
+                'standard': adm.standard or 'General',
+                'pending': float(pend),
+            })
+            other_total += pend
+
+    if include_unassigned_extra and unassigned_extra:
+        _, _, un_pend = _sum_extra_charges(unassigned_extra)
+        if un_pend > MONEY_ZERO:
+            other_dues.append({
+                'session_name': 'Extra Charges & Add-ons',
+                'standard': '',
+                'pending': float(un_pend),
+            })
+            other_total += un_pend
+
+    for pd in student.previous_dues.all():
+        if exclude_previous_due_id and str(pd.id) == str(exclude_previous_due_id):
+            continue
+        pd_pend = max(MONEY_ZERO, pd.outstanding_amount - pd.collected_amount)
+        if pd_pend > MONEY_ZERO:
+            orig_sess = pd.original_session.name if pd.original_session else 'Prior'
+            other_dues.append({
+                'session_name': f"Prior Dues ({orig_sess})",
+                'standard': '',
+                'pending': float(pd_pend),
+            })
+            other_total += pd_pend
+
+    try:
+        curr_dec = Decimal(str(current_balance or 0))
+    except Exception:
+        curr_dec = MONEY_ZERO
+    overall = max(MONEY_ZERO, curr_dec) + other_total
+    return other_dues, other_total, overall
 
 
 def can_manage_system(request):
@@ -1796,6 +2778,31 @@ def is_user_authorized_for_student(user, student) -> bool:
     return True
 
 
+def _is_branch_restricted(user) -> bool:
+    """Return True when the authenticated user is a branch manager bound to a single branch."""
+    if not user or not getattr(user, 'is_active', False):
+        return False
+    if getattr(user, 'is_developer', False) or getattr(user, 'is_class_owner', False):
+        return False
+    return bool(user.is_branch_manager and has_permission(user, 'restricted_to_assigned_branch'))
+
+
+def _toggle_student_archive_for_user(student, current_user):
+    """
+    Archive or reactivate a student's enrollments within the caller's authorized branch scope
+    and immediately invalidate cached student and financial views.
+    """
+    target_qs = student.admissions.all()
+    if _is_branch_restricted(current_user):
+        target_qs = target_qs.filter(branch_id=current_user.branch_id) if current_user.branch_id else student.admissions.none()
+    has_active = target_qs.filter(is_active=True).exists()
+    new_active = not has_active
+    target_qs.update(is_active=new_active)
+    invalidate_student_cache(student.id)
+    invalidate_financial_cache()
+    return new_active, ("reactivated" if new_active else "archived")
+
+
 def dashboard_view(request):
     """
     Main Executive Dashboard View.
@@ -1825,8 +2832,8 @@ def dashboard_view(request):
     if not is_all_sessions and active_session:
         admissions_qs = admissions_qs.filter(session_id=active_session.id)
         payments_qs = payments_qs.filter(session_id=active_session.id)
-        if active_session.start_date and active_session.end_date:
-            sess_end = active_session.end_date.replace(hour=23, minute=59, second=59, microsecond=999999) if hasattr(active_session.end_date, 'replace') else active_session.end_date
+        sess_end = _session_end_dt(active_session)
+        if active_session.start_date and sess_end:
             expenses_qs = expenses_qs.filter(expense_date__range=[active_session.start_date, sess_end])
         else:
             expenses_qs = expenses_qs.none()
@@ -1868,9 +2875,11 @@ def dashboard_view(request):
         # 5. Session Cumulative Macro Metrics
         active_students_count = admissions_qs.count()
         plan_expected_fees = FeePlan.objects.filter(admission__in=admissions_qs).aggregate(tot=Sum('net_payable'))['tot'] or MONEY_ZERO
-        # Fee-plan collection metrics must strictly correspond to active admissions in scope
+        # Fee-plan collection metrics must strictly correspond to active admissions in scope (tuition portion only)
         current_fee_payments_qs = payments_qs.filter(admission__in=admissions_qs)
-        plan_collected_fees = current_fee_payments_qs.aggregate(tot=Sum('total_amount'))['tot'] or MONEY_ZERO
+        plan_collected_fees = current_fee_payments_qs.aggregate(
+            tot=Coalesce(Sum(F('total_amount') - F('extra_charge_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+        )['tot'] or MONEY_ZERO
 
         # Historical / Carried-forward dues within active scope
         prev_dues_scope = PreviousSessionDue.objects.filter(student__admissions__in=admissions_qs).distinct()
@@ -1886,32 +2895,47 @@ def dashboard_view(request):
         if is_all_sessions:
             # In All-Sessions scope, historical FeePlans already encompass all primary agreed fees.
             # Carried dues (PreviousSessionDue) are intra-session transfers; adding them would double-count carried debt.
-            total_expected_fees = plan_expected_fees
-            total_collected_fees = plan_collected_fees
+            tuition_expected_fees = plan_expected_fees
+            tuition_collected_fees = plan_collected_fees
         else:
-            total_expected_fees = plan_expected_fees + prev_outstanding
-            total_collected_fees = plan_collected_fees + prev_collected
+            tuition_expected_fees = plan_expected_fees + prev_outstanding
+            tuition_collected_fees = plan_collected_fees + prev_collected
 
         # Calculate true pending fees across active student accounts (never netting one student's surplus against another's debt)
         paid_per_adm = dict(
-            current_fee_payments_qs.values('admission_id').annotate(tot=Sum('total_amount')).values_list('admission_id', 'tot')
+            current_fee_payments_qs.values('admission_id').annotate(
+                tot=Coalesce(Sum(F('total_amount') - F('extra_charge_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+            ).values_list('admission_id', 'tot')
         )
         plan_pending_fees = sum(
             (max(MONEY_ZERO, fp.net_payable - paid_per_adm.get(fp.admission_id, MONEY_ZERO))
              for fp in FeePlan.objects.filter(admission__in=admissions_qs)),
             MONEY_ZERO
         )
-        total_pending_fees = plan_pending_fees if is_all_sessions else (plan_pending_fees + prev_pending)
+        tuition_pending_fees = plan_pending_fees if is_all_sessions else (plan_pending_fees + prev_pending)
+
+        dash_ex_data = _get_scoped_extra_charges_data(
+            branch_id=selected_branch_id,
+            session_id=selected_session_id,
+            target_session=active_session if (not is_all_sessions and active_session) else None,
+        )
+        extra_expected_fees = dash_ex_data['summary']['totalBilled']
+        extra_collected_fees = dash_ex_data['summary']['totalPaid']
+        extra_pending_fees = dash_ex_data['summary']['totalPending']
+
+        total_expected_fees = tuition_expected_fees + extra_expected_fees
+        total_collected_fees = tuition_collected_fees + extra_collected_fees
+        total_pending_fees = tuition_pending_fees + extra_pending_fees
 
         # 6. Installments Due Today & Overdue Dues
-        due_today_count = 0
+        due_today_student_ids = set()
         due_today_amount = MONEY_ZERO
-        overdue_count = 0
+        overdue_student_ids = set()
         overdue_amount = MONEY_ZERO
 
         installments = Installment.objects.filter(
             fee_plan__admission__in=admissions_qs
-        ).select_related('fee_plan').prefetch_related('allocations__payment')
+        ).select_related('fee_plan', 'fee_plan__admission').prefetch_related('allocations__payment')
 
         for inst in installments:
             adm_id = inst.fee_plan.admission_id
@@ -1925,11 +2949,34 @@ def dashboard_view(request):
             if bal > 0 and inst.due_date:
                 inst_date = timezone.localtime(inst.due_date).date() if timezone.is_aware(inst.due_date) else inst.due_date.date()
                 if inst_date == today_date:
-                    due_today_count += 1
+                    due_today_student_ids.add(inst.fee_plan.admission.student_id)
                     due_today_amount += bal
                 elif inst_date < today_date:
-                    overdue_count += 1
+                    overdue_student_ids.add(inst.fee_plan.admission.student_id)
                     overdue_amount += bal
+
+        # Include overdue / due-today Extra Charges & Prior Dues so Dashboard matches Fees Dues Register
+        for ch in dash_ex_data.get('charges', []):
+            ch_bal = max(MONEY_ZERO, (ch.amount or MONEY_ZERO) - (ch.paid_amount or MONEY_ZERO))
+            if ch_bal <= MONEY_ZERO:
+                continue
+            ch_dt = ch.charge_date or ch.created_at
+            ch_date = (timezone.localtime(ch_dt).date() if timezone.is_aware(ch_dt) else ch_dt.date()) if ch_dt else today_date
+            if ch_date < today_date:
+                overdue_student_ids.add(ch.student_id)
+                overdue_amount += ch_bal
+            elif ch_date == today_date:
+                due_today_student_ids.add(ch.student_id)
+                due_today_amount += ch_bal
+
+        for pd in prev_dues_scope:
+            pd_bal = max(MONEY_ZERO, (pd.outstanding_amount or MONEY_ZERO) - (pd.collected_amount or MONEY_ZERO))
+            if pd_bal > MONEY_ZERO:
+                overdue_student_ids.add(pd.student_id)
+                overdue_amount += pd_bal
+
+        due_today_count = len(due_today_student_ids)
+        overdue_count = len(overdue_student_ids)
 
         # 7. Monthly Financial Trend (Past 6 Months)
         monthly_trend = []
@@ -2015,7 +3062,9 @@ def dashboard_view(request):
             else:
                 recent_expenses = recent_expenses.none()
 
-        recent_payments = recent_payments.order_by('-created_at')[:15]
+        recent_payments = recent_payments.annotate(
+            _sort_dt=Coalesce('reversed_at', 'created_at', 'payment_date')
+        ).order_by('-_sort_dt')[:15]
         recent_expenses = recent_expenses.order_by('-created_at')[:15]
 
         merged_activity = []
@@ -2059,18 +3108,20 @@ def dashboard_view(request):
         # 9. Multi-Branch Consolidated Performance Comparison
         branch_comparison = []
         if is_all_branches:
-            active_branches = Branch.objects.filter(is_active=True).order_by('name')
+            active_branches = list(Branch.objects.filter(is_active=True).order_by('name'))
+            seen_prev_due_ids = set()
             for b in active_branches:
                 b_adms = StudentAdmission.objects.filter(branch=b, is_active=True)
                 if not is_all_sessions and active_session:
                     b_adms = b_adms.filter(session=active_session)
                 b_plan_expected = FeePlan.objects.filter(admission__in=b_adms).aggregate(tot=Sum('net_payable'))['tot'] or MONEY_ZERO
-                b_prev_dues = PreviousSessionDue.objects.filter(student__admissions__in=b_adms).distinct()
+                b_prev_dues_qs = PreviousSessionDue.objects.filter(student__admissions__in=b_adms).distinct()
                 if not is_all_sessions and active_session:
-                    b_prev_dues = b_prev_dues.filter(current_session_id=active_session.id)
-                b_prev_agg = b_prev_dues.aggregate(tot_out=Sum('outstanding_amount'), tot_col=Sum('collected_amount'))
-                b_prev_out = b_prev_agg['tot_out'] or MONEY_ZERO
-                b_prev_col = b_prev_agg['tot_col'] or MONEY_ZERO
+                    b_prev_dues_qs = b_prev_dues_qs.filter(current_session_id=active_session.id)
+                b_prev_dues = [d for d in b_prev_dues_qs if d.id not in seen_prev_due_ids]
+                seen_prev_due_ids.update(d.id for d in b_prev_dues)
+                b_prev_out = sum((d.outstanding_amount for d in b_prev_dues), MONEY_ZERO)
+                b_prev_col = sum((d.collected_amount for d in b_prev_dues), MONEY_ZERO)
                 b_prev_pend = max(MONEY_ZERO, b_prev_out - b_prev_col)
 
                 # Match macro KPIs: All-Sessions avoids double-counting carried debt already in historical FeePlans
@@ -2079,18 +3130,29 @@ def dashboard_view(request):
                 b_payments = Payment.objects.filter(branch=b, is_reversed=False)
                 if not is_all_sessions and active_session:
                     b_payments = b_payments.filter(session=active_session)
-                b_collections = b_payments.aggregate(tot=Sum('total_amount'))['tot'] or MONEY_ZERO
+
+                b_plan_tuition_col = b_payments.filter(admission__in=b_adms).aggregate(
+                    tot=Coalesce(Sum(F('total_amount') - F('extra_charge_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+                )['tot'] or MONEY_ZERO
+                b_tuition_col = b_plan_tuition_col if is_all_sessions else (b_plan_tuition_col + b_prev_col)
+                b_extra_receipted = b_payments.aggregate(
+                    tot=Coalesce(Sum('extra_charge_amount'), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+                )['tot'] or MONEY_ZERO
 
                 # Calculate true pending dues for this branch's active admissions
                 b_paid_map = dict(
-                    b_payments.filter(admission__in=b_adms).values('admission_id').annotate(tot=Sum('total_amount')).values_list('admission_id', 'tot')
+                    b_payments.filter(admission__in=b_adms).values('admission_id').annotate(
+                        tot=Coalesce(Sum(F('total_amount') - F('extra_charge_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+                    ).values_list('admission_id', 'tot')
                 )
                 b_plan_pending = sum(
                     (max(MONEY_ZERO, fp.net_payable - b_paid_map.get(fp.admission_id, MONEY_ZERO))
                      for fp in FeePlan.objects.filter(admission__in=b_adms)),
                     MONEY_ZERO
                 )
-                b_pending_dues = b_plan_pending if is_all_sessions else (b_plan_pending + b_prev_pend)
+                b_ex_info = dash_ex_data['branchMap'].get(b.id, {})
+                b_collections = b_tuition_col + b_extra_receipted + b_ex_info.get('legacy_paid', MONEY_ZERO)
+                b_pending_dues = (b_plan_pending if is_all_sessions else (b_plan_pending + b_prev_pend)) + b_ex_info.get('pending', MONEY_ZERO)
 
                 b_expenses_q = Expense.objects.filter(branch=b)
                 b_sess_end_dt = _session_end_dt(active_session) if (not is_all_sessions and active_session) else None
@@ -2130,6 +3192,12 @@ def dashboard_view(request):
                 'total_expected_fees': total_expected_fees,
                 'total_collected_fees': total_collected_fees,
                 'total_pending_fees': total_pending_fees,
+                'tuition_expected': tuition_expected_fees,
+                'extra_expected': extra_expected_fees,
+                'tuition_collected': tuition_collected_fees,
+                'extra_collected': extra_collected_fees,
+                'tuition_pending': tuition_pending_fees,
+                'extra_pending': extra_pending_fees,
                 'session_plan_pending': plan_pending_fees,
                 'previous_dues_pending': prev_pending,
             },
@@ -2283,7 +3351,7 @@ def quick_search_api_view(request):
 
     admissions = StudentAdmission.objects.filter(is_active=True).select_related(
         'student', 'branch', 'session', 'fee_plan'
-    ).prefetch_related('payments')
+    ).prefetch_related('payments', 'student__extra_charges')
 
     if branch_id and branch_id != 'ALL':
         admissions = admissions.filter(branch_id=branch_id)
@@ -2305,8 +3373,10 @@ def quick_search_api_view(request):
     for adm in admissions[:15]:
         st = adm.student
         net_payable = adm.fee_plan.net_payable if hasattr(adm, 'fee_plan') else MONEY_ZERO
-        paid = sum((p.total_amount for p in adm.payments.all() if not p.is_reversed), MONEY_ZERO)
-        pending = max(MONEY_ZERO, net_payable - paid)
+        paid = sum((p.tuition_amount for p in adm.payments.all() if not p.is_reversed), MONEY_ZERO)
+        by_adm_ex, _, _ = _partition_student_extra_charges(st, [adm], st.extra_charges.all())
+        _, _, ex_pend = _sum_extra_charges(by_adm_ex.get(adm.id, []))
+        pending = max(MONEY_ZERO, net_payable - paid) + ex_pend
 
         results.append({
             'id': st.id,
@@ -2665,10 +3735,7 @@ def students_list_view(request):
             if not is_user_authorized_for_student(current_user, student):
                 messages.error(request, "Access Denied: You cannot modify students outside your assigned branch.")
                 return redirect('students_list')
-            has_active = student.admissions.filter(is_active=True).exists()
-            new_active = not has_active
-            student.admissions.all().update(is_active=new_active)
-            status_word = "reactivated" if new_active else "archived"
+            _, status_word = _toggle_student_archive_for_user(student, current_user)
             messages.success(request, f"Student '{student.full_name}' has been {status_word} successfully.")
             return redirect('students_list')
 
@@ -2774,8 +3841,26 @@ def students_list_view(request):
                     admission=OuterRef('pk'),
                     is_reversed=False
                 ).values('admission').annotate(
-                    tot=Sum('total_amount')
+                    tot=Sum(F('total_amount') - F('extra_charge_amount'))
                 ).values('tot')[:1],
+                output_field=DecimalField(max_digits=12, decimal_places=2)
+            ),
+            Value(Decimal('0.00'), output_field=DecimalField(max_digits=12, decimal_places=2))
+        )
+        ex_tot_sq = Coalesce(
+            Subquery(
+                StudentExtraCharge.objects.filter(
+                    Q(admission=OuterRef('pk')) | Q(admission__isnull=True, student=OuterRef('student_id'), session=OuterRef('session_id'))
+                ).values('student').annotate(tot=Sum('amount')).values('tot')[:1],
+                output_field=DecimalField(max_digits=12, decimal_places=2)
+            ),
+            Value(Decimal('0.00'), output_field=DecimalField(max_digits=12, decimal_places=2))
+        )
+        ex_paid_sq = Coalesce(
+            Subquery(
+                StudentExtraCharge.objects.filter(
+                    Q(admission=OuterRef('pk')) | Q(admission__isnull=True, student=OuterRef('student_id'), session=OuterRef('session_id'))
+                ).values('student').annotate(tot=Sum('paid_amount')).values('tot')[:1],
                 output_field=DecimalField(max_digits=12, decimal_places=2)
             ),
             Value(Decimal('0.00'), output_field=DecimalField(max_digits=12, decimal_places=2))
@@ -2785,21 +3870,36 @@ def students_list_view(request):
             _plan_net=Coalesce(
                 F('fee_plan__net_payable'),
                 Value(Decimal('0.00'), output_field=DecimalField(max_digits=12, decimal_places=2))
-            )
+            ),
+            _ex_tot=ex_tot_sq,
+            _ex_paid=ex_paid_sq,
+        ).annotate(
+            _comb_agreed=F('_plan_net') + F('_ex_tot'),
+            _comb_paid=F('_paid_tot') + F('_ex_paid'),
         )
+        unass_pending_q = Q(
+            extra_charges__admission__isnull=True,
+            extra_charges__amount__gt=F('extra_charges__paid_amount'),
+        )
+        if branch_id and branch_id != 'ALL':
+            unass_pending_q &= Q(extra_charges__branch_id=branch_id)
+        if session_id and session_id != 'ALL':
+            unass_pending_q &= (Q(extra_charges__session_id=session_id) | Q(extra_charges__session__isnull=True))
+        unpaid_unass_students = Student.objects.filter(unass_pending_q)
+
         if fee_status_filter == 'PAID':
             admissions_qs = admissions_qs.filter(
-                Q(_paid_tot__gte=F('_plan_net'), _plan_net__gt=0) | Q(_plan_net=0)
-            )
+                Q(_comb_paid__gte=F('_comb_agreed'), _comb_agreed__gt=0) | Q(_comb_agreed=0)
+            ).exclude(student__in=unpaid_unass_students)
         elif fee_status_filter == 'PARTIAL':
             admissions_qs = admissions_qs.filter(
-                _paid_tot__gt=0,
-                _paid_tot__lt=F('_plan_net')
+                _comb_paid__gt=0,
+                _comb_paid__lt=F('_comb_agreed')
             )
         elif fee_status_filter == 'UNPAID':
             admissions_qs = admissions_qs.filter(
-                _paid_tot__lte=0,
-                _plan_net__gt=0
+                _comb_paid__lte=0,
+                _comb_agreed__gt=0
             )
         elif fee_status_filter == 'HAS_DUES':
             if session_id and session_id != 'ALL':
@@ -2812,8 +3912,9 @@ def students_list_view(request):
                     previous_dues__outstanding_amount__gt=F('previous_dues__collected_amount')
                 )
             admissions_qs = admissions_qs.filter(
-                Q(_plan_net__gt=F('_paid_tot')) |
-                Q(student__in=prev_due_students)
+                Q(_comb_agreed__gt=F('_comb_paid')) |
+                Q(student__in=prev_due_students) |
+                Q(student__in=unpaid_unass_students)
             )
 
     admissions_qs = admissions_qs.order_by('-created_at')
@@ -2823,7 +3924,7 @@ def students_list_view(request):
     # Fast cached subquery aggregates (eliminates repeated full-table scans on pagination)
     kpi_cache_key = build_cache_key(
         'students',
-        f"kpis_{branch_id}_{session_id}_{standard_filter}_{search_q}_{status_filter}_{fee_status_filter}"
+        f"kpis_v3_{branch_id}_{session_id}_{standard_filter}_{search_q}_{status_filter}_{fee_status_filter}"
     )
     cached_kpis = safe_cache_get(kpi_cache_key)
 
@@ -2847,26 +3948,87 @@ def students_list_view(request):
             active_count = admissions_qs.filter(is_active=True).count()
             archived_count = max(0, total_count - active_count)
 
-        tot_session_fees_agg = FeePlan.objects.filter(admission_id__in=admissions_qs.values('id')).aggregate(tot=Sum('net_payable'))['tot'] or MONEY_ZERO
-        tot_session_paid_agg = Payment.objects.filter(admission_id__in=admissions_qs.values('id'), is_reversed=False).aggregate(tot=Sum('total_amount'))['tot'] or MONEY_ZERO
-        total_session_fees = tot_session_fees_agg
-        total_session_paid = tot_session_paid_agg
-        total_session_pending = max(MONEY_ZERO, total_session_fees - total_session_paid)
+        matching_adm_ids = list(admissions_qs.values_list('id', flat=True))
+        matching_student_ids = list(admissions_qs.values_list('student_id', flat=True).distinct())
 
-        # Multi-session overall pending
+        tot_session_fees_agg = FeePlan.objects.filter(admission_id__in=matching_adm_ids).aggregate(tot=Sum('net_payable'))['tot'] or MONEY_ZERO
+        sess_paid_map = dict(
+            Payment.objects.filter(admission_id__in=matching_adm_ids, is_reversed=False)
+            .values('admission_id')
+            .annotate(tot=Coalesce(Sum(F('total_amount') - F('extra_charge_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))))
+            .values_list('admission_id', 'tot')
+        )
+        tot_session_paid_agg = sum(sess_paid_map.values(), MONEY_ZERO)
+        sess_plan_rows = FeePlan.objects.filter(admission_id__in=matching_adm_ids).values_list('admission_id', 'net_payable')
+        sess_tuition_pending = sum(
+            (max(MONEY_ZERO, (np or MONEY_ZERO) - sess_paid_map.get(aid, MONEY_ZERO)) for aid, np in sess_plan_rows),
+            MONEY_ZERO,
+        )
+
+        ex_session_q = Q(admission_id__in=matching_adm_ids)
+        unass_q = Q(admission__isnull=True, student_id__in=matching_student_ids)
+        if branch_id and branch_id != 'ALL':
+            unass_q &= Q(branch_id=branch_id)
+        if session_id and session_id != 'ALL':
+            unass_q &= (Q(session_id=session_id) | Q(session__isnull=True))
+        sc_ex_agg = StudentExtraCharge.objects.filter(ex_session_q | unass_q).aggregate(
+            tot_b=Coalesce(Sum('amount'), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+            tot_p=Coalesce(Sum('paid_amount'), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+        )
+        sc_ex_b = sc_ex_agg['tot_b'] or MONEY_ZERO
+        sc_ex_p = sc_ex_agg['tot_p'] or MONEY_ZERO
+        sess_ex_pending = StudentExtraCharge.objects.filter(
+            (ex_session_q | unass_q),
+            amount__gt=F('paid_amount'),
+        ).aggregate(
+            pend=Coalesce(Sum(F('amount') - F('paid_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+        )['pend'] or MONEY_ZERO
+
+        total_session_fees = tot_session_fees_agg + sc_ex_b
+        total_session_paid = tot_session_paid_agg + sc_ex_p
+        total_session_pending = sess_tuition_pending + sess_ex_pending
+
+        # Multi-session overall pending (per-record clamped, branch-scoped & matching-student scoped when filtered)
+        is_row_filtered = bool(search_q or standard_filter != 'ALL' or fee_status_filter != 'ALL' or status_filter != 'true')
         all_adms_qs = StudentAdmission.objects.filter(is_active=True)
         if branch_id and branch_id != 'ALL':
             all_adms_qs = all_adms_qs.filter(branch_id=branch_id)
-        tot_all_agreed = FeePlan.objects.filter(admission__in=all_adms_qs).aggregate(tot=Sum('net_payable'))['tot'] or MONEY_ZERO
-        tot_all_paid = Payment.objects.filter(admission__in=all_adms_qs, is_reversed=False).aggregate(tot=Sum('total_amount'))['tot'] or MONEY_ZERO
-        all_sess_pending = max(MONEY_ZERO, tot_all_agreed - tot_all_paid)
-
-        prev_dues_agg = PreviousSessionDue.objects.aggregate(
-            tot_out=Sum('outstanding_amount'),
-            tot_col=Sum('collected_amount')
+        if is_row_filtered:
+            all_adms_qs = all_adms_qs.filter(student_id__in=matching_student_ids)
+        all_adm_id_list = list(all_adms_qs.values_list('id', flat=True))
+        all_paid_map = dict(
+            Payment.objects.filter(admission_id__in=all_adm_id_list, is_reversed=False)
+            .values('admission_id')
+            .annotate(tot=Coalesce(Sum(F('total_amount') - F('extra_charge_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))))
+            .values_list('admission_id', 'tot')
         )
-        all_prev_pending = max(MONEY_ZERO, (prev_dues_agg['tot_out'] or MONEY_ZERO) - (prev_dues_agg['tot_col'] or MONEY_ZERO))
-        total_overall_pending = all_sess_pending + all_prev_pending
+        all_plan_rows = FeePlan.objects.filter(admission_id__in=all_adm_id_list).values_list('admission_id', 'net_payable')
+        all_sess_pending = sum(
+            (max(MONEY_ZERO, (np or MONEY_ZERO) - all_paid_map.get(aid, MONEY_ZERO)) for aid, np in all_plan_rows),
+            MONEY_ZERO,
+        )
+
+        prev_dues_qs = PreviousSessionDue.objects.filter(outstanding_amount__gt=F('collected_amount'))
+        if branch_id and branch_id != 'ALL':
+            prev_dues_qs = prev_dues_qs.filter(student__admissions__branch_id=branch_id).distinct()
+        if is_row_filtered:
+            prev_dues_qs = prev_dues_qs.filter(student_id__in=matching_student_ids)
+        all_prev_pending = prev_dues_qs.aggregate(
+            pend=Coalesce(Sum(F('outstanding_amount') - F('collected_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+        )['pend'] or MONEY_ZERO
+
+        all_ex_qs = StudentExtraCharge.objects.filter(
+            Q(admission__is_active=True) | Q(admission__isnull=True),
+            amount__gt=F('paid_amount'),
+        )
+        if branch_id and branch_id != 'ALL':
+            all_ex_qs = all_ex_qs.filter(Q(admission__branch_id=branch_id) | Q(admission__isnull=True, branch_id=branch_id))
+        if is_row_filtered:
+            all_ex_qs = all_ex_qs.filter(student_id__in=matching_student_ids)
+        all_ex_pending = all_ex_qs.aggregate(
+            pend=Coalesce(Sum(F('amount') - F('paid_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+        )['pend'] or MONEY_ZERO
+        total_overall_pending = all_sess_pending + all_prev_pending + all_ex_pending
 
         safe_cache_set(
             kpi_cache_key,
@@ -3033,7 +4195,18 @@ def student_detail_view(request, student_id):
                 return redirect('student_detail', student_id=student.id)
 
             admission_id = request.POST.get('admission_id')
-            current_adm = student.admissions.filter(id=admission_id).first() if admission_id else student.admissions.filter(is_active=True).first()
+            current_adm = student.admissions.filter(id=admission_id).first() if admission_id else (
+                student.admissions.filter(
+                    **({'branch_id': current_user.branch_id} if _is_branch_restricted(current_user) else {}),
+                    is_active=True,
+                ).order_by('-created_at').first()
+                or student.admissions.filter(
+                    **({'branch_id': current_user.branch_id} if _is_branch_restricted(current_user) else {}),
+                ).order_by('-created_at').first()
+            )
+            if current_adm and not is_user_authorized_for_branch(current_user, current_adm.branch_id):
+                messages.error(request, "Access Denied: You cannot modify enrollment details outside your assigned branch.")
+                return redirect('student_detail', student_id=student.id)
 
             try:
                 with transaction.atomic():
@@ -3131,10 +4304,10 @@ def student_detail_view(request, student_id):
 
         # 5. Toggle Archive
         elif action == 'toggle_archive':
-            has_active = student.admissions.filter(is_active=True).exists()
-            new_active = not has_active
-            student.admissions.all().update(is_active=new_active)
-            status_word = "reactivated" if new_active else "archived"
+            if not has_permission(current_user, 'can_edit_students'):
+                messages.error(request, "Access Denied: You do not have permission to archive or reactivate students.")
+                return redirect('student_detail', student_id=student.id)
+            _, status_word = _toggle_student_archive_for_user(student, current_user)
             messages.success(request, f"Student '{student.full_name}' {status_word} successfully.")
             return redirect('student_detail', student_id=student.id)
 
@@ -3195,30 +4368,13 @@ def student_detail_view(request, student_id):
             if refund_mode not in VALID_PAYMENT_MODES:
                 refund_mode = 'CASH'
 
-            formatted_reason = f"[REFUND via {refund_mode}] {reversal_reason}"
-
             try:
-                with transaction.atomic():
-                    locked_payment = Payment.objects.select_for_update().get(id=payment.id, student_id=student.id)
-                    if locked_payment.is_reversed:
-                        raise _ValidationAbort(f"Receipt #{locked_payment.receipt_number} has already been refunded/reversed.")
-                    locked_payment.is_reversed = True
-                    locked_payment.reversal_reason = formatted_reason
-                    locked_payment.reversed_at = timezone.now()
-                    locked_payment.reversed_by = current_user
-                    locked_payment.updated_by = current_user
-                    locked_payment.save()
-
-                    if locked_payment.previous_due_id:
-                        pd = PreviousSessionDue.objects.select_for_update().get(id=locked_payment.previous_due_id)
-                        pd.collected_amount = max(MONEY_ZERO, pd.collected_amount - locked_payment.total_amount)
-                        pd.save()
+                _reverse_payment_atomically(
+                    payment.id, current_user, refund_mode, reversal_reason, student_id=student.id
+                )
             except _ValidationAbort as vexc:
                 messages.warning(request, str(vexc))
                 return redirect(f"{request.path}?tab=payments")
-
-            invalidate_financial_cache()
-            invalidate_student_cache(student.id)
 
             messages.success(
                 request,
@@ -3237,8 +4393,8 @@ def student_detail_view(request, student_id):
     if admission_id:
         current_adm = admissions.filter(id=admission_id).first()
 
+    scope_b_id, scope_s_id, scope_b, scope_s = get_active_scope(request)
     if not current_adm:
-        scope_b_id, scope_s_id, scope_b, scope_s = get_active_scope(request)
         if scope_s_id and scope_s_id != 'ALL':
             current_adm = admissions.filter(session_id=scope_s_id).first()
         if not current_adm and scope_b_id and scope_b_id != 'ALL':
@@ -3247,56 +4403,16 @@ def student_detail_view(request, student_id):
     if not current_adm:
         current_adm = admissions.filter(is_active=True).first() or admissions.first()
 
-    # Enrich admissions with financial snapshot for multi-session tab switcher
     admissions_list = list(admissions)
-    for adm in admissions_list:
-        fp = getattr(adm, 'fee_plan', None)
-        adm_payable = fp.net_payable if fp and fp.net_payable else MONEY_ZERO
-        adm_payments = [p for p in adm.payments.all() if not p.is_reversed]
-        adm_paid = sum((p.total_amount for p in adm_payments), MONEY_ZERO)
-        adm_pending = max(MONEY_ZERO, adm_payable - adm_paid)
-        adm.adm_payable = adm_payable
-        adm.adm_paid = adm_paid
-        adm.adm_pending = adm_pending
-        adm.adm_is_cleared = (adm_pending <= 0 and adm_payable > 0)
-        adm.is_selected = bool(current_adm and adm.id == current_adm.id)
-        adm.is_latest = bool(len(admissions_list) > 0 and adm.id == admissions_list[0].id)
-
-    # Fee summary for current admission
+    profile_fin = _build_student_profile_financials(
+        student, current_adm=current_adm, admissions_list=admissions_list, scope_s_id=scope_s_id
+    )
+    fee_summary = profile_fin['fee_summary']
+    previous_dues = profile_fin['previous_dues']
     fee_plan = getattr(current_adm, 'fee_plan', None) if current_adm else None
-    total_fees = fee_plan.total_fees if fee_plan else MONEY_ZERO
-    total_discount = fee_plan.total_discount if fee_plan else MONEY_ZERO
-    net_payable = fee_plan.net_payable if fee_plan else MONEY_ZERO
+    tuition_pending = fee_summary['tuition_pending']
 
-    session_payments = sorted([p for p in current_adm.payments.all() if not p.is_reversed], key=lambda x: x.payment_date, reverse=True) if current_adm else []
-    total_paid = sum(p.total_amount for p in session_payments)
-    session_pending = max(MONEY_ZERO, net_payable - total_paid)
-
-    # Consolidated financial calculation across ALL academic sessions for this student
-    all_previous_dues = list(student.previous_dues.select_related('original_session', 'current_session'))
-    all_prev_total = sum((d.outstanding_amount for d in all_previous_dues), MONEY_ZERO)
-    all_prev_collected = sum((d.collected_amount for d in all_previous_dues), MONEY_ZERO)
-    all_previous_dues_pending = sum((max(MONEY_ZERO, d.outstanding_amount - d.collected_amount) for d in all_previous_dues), MONEY_ZERO)
-
-    lifetime_total_fees = sum((adm.adm_payable for adm in admissions_list), MONEY_ZERO) + all_prev_total
-    lifetime_paid_fees = sum((adm.adm_paid for adm in admissions_list), MONEY_ZERO) + all_prev_collected
-    lifetime_pending_fees = sum((adm.adm_pending for adm in admissions_list), MONEY_ZERO) + all_previous_dues_pending
-
-    # True consolidated overall pending across all academic sessions & historical dues
-    overall_pending = lifetime_pending_fees
-
-    # Previous session dues for the currently selected session view (if any legacy record)
-    previous_due_session_id = current_adm.session_id if current_adm else scope_s_id
-    if previous_due_session_id and previous_due_session_id != 'ALL':
-        previous_dues = [d for d in all_previous_dues if d.current_session_id == previous_due_session_id]
-    else:
-        previous_dues = list(all_previous_dues)
-    previous_dues_pending = sum((max(MONEY_ZERO, d.outstanding_amount - d.collected_amount) for d in previous_dues), MONEY_ZERO)
-
-    # Dues in all other academic sessions outside the current view
-    other_sessions_pending = max(MONEY_ZERO, overall_pending - session_pending)
-
-    # Installment schedule
+    # Installment schedule (strictly tracks Tuition milestones)
     installments_data = []
     next_due_date = None
     next_due_status = 'PAID'
@@ -3304,7 +4420,7 @@ def student_detail_view(request, student_id):
         for inst in sorted(fee_plan.installments.all(), key=lambda x: x.installment_no):
             paid = sum(a.allocated_amount for a in inst.allocations.all() if not a.payment.is_reversed)
             balance = max(MONEY_ZERO, inst.amount_due - paid)
-            is_cleared = balance <= 0 or session_pending <= 0
+            is_cleared = balance <= 0 or tuition_pending <= 0
             status = 'PAID' if is_cleared else inst.status
             if not is_cleared and next_due_date is None:
                 next_due_date = inst.due_date
@@ -3324,10 +4440,12 @@ def student_detail_view(request, student_id):
         notes__icontains='Capability testing dummy'
     ).select_related(
         'branch', 'session', 'admission', 'admission__fee_plan', 'previous_due', 'reversed_by', 'received_by', 'created_by'
-    ).prefetch_related('allocations__installment', 'admission__payments').order_by('-payment_date'))
+    ).prefetch_related(
+        'allocations__installment',
+        'extra_charge_allocations__extra_charge__category',
+        'admission__payments',
+    ).order_by('-payment_date', '-created_at'))
 
-    inst_settings = get_institute_settings_dict()
-    inst_name = inst_settings.get('institute_name', 'Sutawane Classes')
     target_phone = student.parent_phone or student.student_phone
 
     for p in all_payments:
@@ -3337,6 +4455,16 @@ def student_detail_view(request, student_id):
 
             target_branch = p.branch or (p.admission.branch if p.admission else None)
             b_brand = get_branch_branding(target_branch)
+            p_session_name = (
+                p.session.name if p.session else (p.admission.session.name if p.admission and p.admission.session else '')
+            )
+            other_dues, _, overall_pend = get_student_multi_session_dues_breakdown(
+                student,
+                exclude_admission_id=p.admission_id,
+                exclude_previous_due_id=p.previous_due_id,
+                current_balance=remaining_balance,
+                include_unassigned_extra=bool(p.admission_id),
+            )
 
             msg = build_receipt_whatsapp_message(
                 institute_name=b_brand['class_name'],
@@ -3352,6 +4480,9 @@ def student_detail_view(request, student_id):
                 remaining_balance=remaining_balance,
                 branch_name=b_brand['branch_name'],
                 helpline=b_brand['phone'],
+                session_name=p_session_name,
+                other_sessions_dues=other_dues,
+                overall_pending=float(overall_pend),
             )
             p.whatsapp_url = generate_whatsapp_url(target_phone, msg)
         else:
@@ -3361,33 +4492,14 @@ def student_detail_view(request, student_id):
     sessions = AcademicSession.objects.filter(isActive=True).order_by('-start_date')
     branches = Branch.objects.filter(is_active=True).order_by('name')
 
-    paid_percentage = round((float(total_paid) / float(net_payable) * 100), 1) if net_payable and float(net_payable) > 0 else (100.0 if total_paid and float(total_paid) > 0 else 0.0)
-    pending_percentage = round(max(0.0, 100.0 - float(paid_percentage)), 1)
-
-    overall_paid_percentage = round((float(lifetime_paid_fees) / float(lifetime_total_fees) * 100), 1) if lifetime_total_fees and float(lifetime_total_fees) > 0 else (100.0 if lifetime_paid_fees and float(lifetime_paid_fees) > 0 else 0.0)
-    overall_pending_percentage = round(max(0.0, 100.0 - float(overall_paid_percentage)), 1)
+    extra_charge_categories = _get_extra_charge_categories_with_stats()
+    extra_charges_list, extra_charges_summary = _serialize_student_extra_charges(student)
 
     context = {
         'student': student,
         'current_admission': current_adm,
         'all_admissions': admissions_list,
-        'fee_summary': {
-            'total_fees': total_fees,
-            'total_discount': total_discount,
-            'net_payable': net_payable,
-            'total_paid': total_paid,
-            'session_pending': session_pending,
-            'other_sessions_pending': other_sessions_pending,
-            'previous_dues_pending': previous_dues_pending,
-            'overall_pending': overall_pending,
-            'lifetime_total_fees': lifetime_total_fees,
-            'lifetime_paid_fees': lifetime_paid_fees,
-            'lifetime_pending_fees': lifetime_pending_fees,
-            'paid_percentage': paid_percentage,
-            'pending_percentage': pending_percentage,
-            'overall_paid_percentage': overall_paid_percentage,
-            'overall_pending_percentage': overall_pending_percentage,
-        },
+        'fee_summary': fee_summary,
         'installments_data': installments_data,
         'payments': all_payments,
         'previous_dues': previous_dues,
@@ -3396,6 +4508,9 @@ def student_detail_view(request, student_id):
         'courses': courses,
         'sessions': sessions,
         'branches': branches,
+        'extra_charge_categories': extra_charge_categories,
+        'extra_charges_list': extra_charges_list,
+        'extra_charges_summary': extra_charges_summary,
     }
     return render(request, 'student_detail.html', context)
 
@@ -3535,6 +4650,33 @@ def suggest_next_standard(standard: str) -> str:
     return standard
 
 
+def _compute_promotion_pending_dues(student, adm):
+    """Return net tuition fees, tuition pending, extra pending, prior pending, and combined pending for promotion UI."""
+    fee_plan = getattr(adm, 'fee_plan', None) if adm else None
+    total_fees = fee_plan.net_payable if fee_plan else MONEY_ZERO
+    paid_tuition = (
+        sum((p.tuition_amount for p in adm.payments.filter(is_reversed=False)), MONEY_ZERO)
+        if adm else MONEY_ZERO
+    )
+    tuition_pending = max(MONEY_ZERO, total_fees - paid_tuition)
+
+    admissions_all = list(student.admissions.all()) if student else []
+    by_adm_ex, unass_ex, _ = _partition_student_extra_charges(student, admissions_all)
+    adm_ex = list(by_adm_ex.get(adm.id, [])) if adm else []
+    latest_adm = sorted(admissions_all, key=lambda a: a.created_at, reverse=True)
+    if (not adm and unass_ex) or (adm and latest_adm and latest_adm[0].id == adm.id):
+        adm_ex = adm_ex + list(unass_ex)
+    _, _, extra_pending = _sum_extra_charges(adm_ex)
+
+    prior_qs = student.previous_dues.all() if student else PreviousSessionDue.objects.none()
+    if adm and adm.session_id:
+        prior_qs = prior_qs.filter(current_session_id=adm.session_id)
+    prior_pending = sum((pd.pending_amount for pd in prior_qs), MONEY_ZERO)
+
+    total_pending = (tuition_pending + extra_pending + prior_pending).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+    return total_fees, tuition_pending, extra_pending, prior_pending, total_pending
+
+
 def student_promotion_preview_view(request, student_id):
     """
     Live promotion preview endpoint for single student.
@@ -3551,11 +4693,8 @@ def student_promotion_preview_view(request, student_id):
 
     current_adm = student.admissions.filter(is_active=True).order_by('-created_at').first() or student.admissions.order_by('-created_at').first()
 
-    # Dues calculation from current admission
-    fee_plan = getattr(current_adm, 'fee_plan', None) if current_adm else None
-    total_fees = fee_plan.net_payable if fee_plan else MONEY_ZERO
-    paid = sum((p.total_amount for p in current_adm.payments.filter(is_reversed=False)), MONEY_ZERO) if current_adm else MONEY_ZERO
-    current_pending_due = max(MONEY_ZERO, total_fees - paid)
+    # Dues calculation from current admission (Tuition + Extra Charges + Prior Dues)
+    total_fees, current_tuition_pending, current_extra_pending, current_prior_pending, current_pending_due = _compute_promotion_pending_dues(student, current_adm)
 
     # Sessions
     sessions = list(AcademicSession.objects.filter(isActive=True).order_by('-start_date'))
@@ -3582,9 +4721,19 @@ def student_promotion_preview_view(request, student_id):
             # Fallback to session different from current admission session
             target_session = next((s for s in sessions if not current_adm or s.id != current_adm.session_id), sessions[0])
 
+    existing_enrollments = [
+        {
+            'session_id': str(a.session_id),
+            'session_name': a.session.name if a.session else '',
+            'standard': a.standard or '',
+        }
+        for a in student.admissions.select_related('session').all()
+    ]
     is_already_promoted = False
-    if target_session:
-        is_already_promoted = student.admissions.filter(session=target_session).exists()
+    existing_courses_in_target = (
+        [e['standard'] for e in existing_enrollments if target_session and e['session_id'] == str(target_session.id)]
+        if target_session else []
+    )
 
     suggested_standard = suggest_next_standard(current_adm.standard if current_adm else '')
     branches = Branch.objects.filter(is_active=True).order_by('name')
@@ -3608,10 +4757,15 @@ def student_promotion_preview_view(request, student_id):
         'student': student,
         'current_admission': current_adm,
         'current_pending_due': current_pending_due,
+        'current_tuition_pending': current_tuition_pending,
+        'current_extra_pending': current_extra_pending,
+        'current_prior_pending': current_prior_pending,
         'sessions': sessions,
         'target_session': target_session,
         'no_future_session': no_future_session,
         'is_already_promoted': is_already_promoted,
+        'existing_enrollments_json': json.dumps(existing_enrollments),
+        'existing_courses_in_target': existing_courses_in_target,
         'suggested_standard': suggested_standard,
         'suggested_roll': suggested_roll,
         'suggested_fees': suggested_fees,
@@ -3702,14 +4856,14 @@ def promote_student_view(request, student_id):
             sessions = list(AcademicSession.objects.filter(isActive=True).order_by('-start_date'))
             courses = Course.objects.filter(is_active=True).order_by('sort_order', 'name')
             branches = Branch.objects.filter(is_active=True).order_by('name')
-            fee_plan = getattr(prev_adm, 'fee_plan', None) if prev_adm else None
-            total_fees = fee_plan.net_payable if fee_plan else MONEY_ZERO
-            paid = sum((p.total_amount for p in prev_adm.payments.filter(is_reversed=False)), MONEY_ZERO) if prev_adm else MONEY_ZERO
-            current_pending_due = max(MONEY_ZERO, total_fees - paid)
+            _, current_tuition_pending, current_extra_pending, current_prior_pending, current_pending_due = _compute_promotion_pending_dues(student, prev_adm)
             context = {
                 'student': student,
                 'current_admission': prev_adm,
                 'current_pending_due': current_pending_due,
+                'current_tuition_pending': current_tuition_pending,
+                'current_extra_pending': current_extra_pending,
+                'current_prior_pending': current_prior_pending,
                 'sessions': sessions,
                 'target_session': target_session,
                 'is_already_promoted': False,
@@ -3729,13 +4883,17 @@ def promote_student_view(request, student_id):
         return _render_promote_error(error_msg)
 
     # Atomic promotion with student & branch row lock preventing concurrent duplicates
+    same_course_warning = None
     try:
         with transaction.atomic():
             Student.objects.select_for_update().get(id=student.id)
             Branch.objects.select_for_update().filter(id=branch_id).first()
 
-            if student.admissions.filter(session_id=target_session_id).exists():
-                raise _ValidationAbort(f"Student {student.full_name} is already admitted in {target_session.name}.")
+            if student.admissions.filter(session_id=target_session_id, standard__iexact=target_standard).exists():
+                same_course_warning = (
+                    f"Warning: {student.full_name} was already enrolled in '{target_standard}' "
+                    f"for session {target_session.name}. An additional enrollment has been created."
+                )
 
             if auto_roll:
                 new_roll_number = generate_next_roll_number(target_branch_obj, target_session)
@@ -3777,12 +4935,22 @@ def promote_student_view(request, student_id):
     except IntegrityError:
         return _render_promote_error("Concurrent enrollment or roll number conflict occurred. Please try again.")
 
+    invalidate_financial_cache()
+    invalidate_student_cache()
+
     if request.headers.get('HX-Request'):
+        _, current_tuition_pending, current_extra_pending, current_prior_pending, current_pending_due = _compute_promotion_pending_dues(student, prev_adm)
         context = {
             'success': True,
             'student': student,
+            'current_admission': prev_adm,
+            'current_pending_due': current_pending_due,
+            'current_tuition_pending': current_tuition_pending,
+            'current_extra_pending': current_extra_pending,
+            'current_prior_pending': current_prior_pending,
             'new_admission': new_admission,
             'previous_due_recorded': previous_due_recorded,
+            'same_course_warning': same_course_warning,
         }
         return render(request, 'modals/promote_student_modal.html', context)
 
@@ -3790,6 +4958,8 @@ def promote_student_view(request, student_id):
         request,
         f"Successfully promoted {student.full_name} to {new_admission.standard} for session {target_session.name}!"
     )
+    if same_course_warning:
+        messages.warning(request, same_course_warning)
     return redirect('student_detail', student_id=student.id)
 
 
@@ -3824,7 +4994,7 @@ def edit_admission_modal_view(request, student_id, admission_id):
 
     fee_plan = getattr(admission, 'fee_plan', None)
     valid_payments = admission.payments.filter(is_reversed=False)
-    already_paid = sum((p.total_amount for p in valid_payments), MONEY_ZERO)
+    already_paid = sum((p.tuition_amount for p in valid_payments), MONEY_ZERO)
     payments_count = valid_payments.count()
 
     tot_fees = fee_plan.total_fees if fee_plan else MONEY_ZERO
@@ -3844,9 +5014,21 @@ def edit_admission_modal_view(request, student_id, admission_id):
         d = timezone.localtime(admission.admission_date) if timezone.is_aware(admission.admission_date) else admission.admission_date
         adm_date_str = d.strftime('%Y-%m-%d')
 
-    sessions = list(AcademicSession.objects.filter(isActive=True).order_by('-start_date'))
-    branches = list(Branch.objects.filter(is_active=True).order_by('name'))
+    sessions = list(
+        AcademicSession.objects.filter(
+            Q(isActive=True) | Q(id=admission.session_id)
+        ).distinct().order_by('-start_date')
+    )
+    if _is_branch_restricted(current_user):
+        branches = list(Branch.objects.filter(id=current_user.branch_id).order_by('name')) if current_user.branch_id else []
+    else:
+        branches = list(
+            Branch.objects.filter(
+                Q(is_active=True) | Q(id=admission.branch_id)
+            ).distinct().order_by('name')
+        )
     courses = list(Course.objects.filter(is_active=True).order_by('sort_order', 'name'))
+    standard_in_courses = any(c.name == admission.standard for c in courses)
 
     can_delete = has_permission(current_user, 'can_delete_students')
     total_enrollments_count = student.admissions.count()
@@ -3857,12 +5039,14 @@ def edit_admission_modal_view(request, student_id, admission_id):
         'fee_plan': fee_plan,
         'already_paid': already_paid,
         'payments_count': payments_count,
+        'extra_charges_count': admission.extra_charges.count(),
         'pending_amount': pending_amount,
         'inst_due_date_str': inst_due_date_str,
         'adm_date_str': adm_date_str,
         'sessions': sessions,
         'branches': branches,
         'courses': courses,
+        'standard_in_courses': standard_in_courses,
         'can_delete': can_delete,
         'total_enrollments_count': total_enrollments_count,
     }
@@ -3916,6 +5100,22 @@ def update_admission_view(request, student_id, admission_id):
                 f"Financial Protection Guard: Cannot permanently delete enrollment '{sess_name}' ({std_name}) "
                 f"because {active_payments.count()} active payment receipt(s) totaling ₹{tot_p:,.0f} are attached to it. "
                 "In compliance with accounting standards, receipts cannot be deleted. Please refund/void the receipts first or mark this enrollment as Inactive/Archived."
+            )
+            target_url = f"/students/{student.id}/?admission_id={admission.id}"
+            if request.headers.get('HX-Request'):
+                response = HttpResponse(status=204)
+                response['HX-Redirect'] = target_url
+                return response
+            return redirect(target_url)
+
+        linked_extra_charges = admission.extra_charges.all()
+        if linked_extra_charges.exists():
+            tot_ec = sum((ch.amount or MONEY_ZERO for ch in linked_extra_charges), MONEY_ZERO)
+            messages.error(
+                request,
+                f"Financial Protection Guard: Cannot permanently delete enrollment '{sess_name}' ({std_name}) "
+                f"because {linked_extra_charges.count()} Extra Charge(s) totaling ₹{tot_ec:,.0f} are linked to it. "
+                "Please delete or reassign those extra charges to another session/General account first."
             )
             target_url = f"/students/{student.id}/?admission_id={admission.id}"
             if request.headers.get('HX-Request'):
@@ -3979,7 +5179,7 @@ def update_admission_view(request, student_id, admission_id):
 
         fee_plan = getattr(admission, 'fee_plan', None)
         valid_payments = admission.payments.filter(is_reversed=False)
-        already_paid = sum((p.total_amount for p in valid_payments), MONEY_ZERO)
+        already_paid = sum((p.tuition_amount for p in valid_payments), MONEY_ZERO)
         payments_count = valid_payments.count()
 
         form_error = None
@@ -4008,7 +5208,7 @@ def update_admission_view(request, student_id, admission_id):
         if not form_error and not target_branch:
             form_error = "Selected campus branch not found."
 
-        # Check roll number collision
+        # Check roll number collision (multiple courses per session are allowed with distinct roll numbers)
         if not form_error:
             collision = StudentAdmission.objects.filter(
                 branch=target_branch,
@@ -4017,12 +5217,6 @@ def update_admission_view(request, student_id, admission_id):
             ).exclude(id=admission.id).exists()
             if collision:
                 form_error = f"Roll number '{roll_number}' is already taken in {target_branch.name} for {target_session.name}."
-
-        # Check duplicate admission in target session
-        if not form_error:
-            session_collision = student.admissions.filter(session=target_session).exclude(id=admission.id).exists()
-            if session_collision:
-                form_error = f"Student already has another admission record in {target_session.name}."
 
         parsed_adm_date = None
         if not form_error and admission_date_str:
@@ -4040,8 +5234,19 @@ def update_admission_view(request, student_id, admission_id):
 
         def _render_edit_adm_error(err_txt):
             if request.headers.get('HX-Request'):
-                sessions = list(AcademicSession.objects.filter(isActive=True).order_by('-start_date'))
-                branches = list(Branch.objects.filter(is_active=True).order_by('name'))
+                sessions = list(
+                    AcademicSession.objects.filter(
+                        Q(isActive=True) | Q(id=admission.session_id)
+                    ).distinct().order_by('-start_date')
+                )
+                if _is_branch_restricted(current_user):
+                    branches = list(Branch.objects.filter(id=current_user.branch_id).order_by('name')) if current_user.branch_id else []
+                else:
+                    branches = list(
+                        Branch.objects.filter(
+                            Q(is_active=True) | Q(id=admission.branch_id)
+                        ).distinct().order_by('name')
+                    )
                 courses = list(Course.objects.filter(is_active=True).order_by('sort_order', 'name'))
                 context = {
                     'student': student,
@@ -4049,12 +5254,14 @@ def update_admission_view(request, student_id, admission_id):
                     'fee_plan': fee_plan,
                     'already_paid': already_paid,
                     'payments_count': payments_count,
+                    'extra_charges_count': admission.extra_charges.count(),
                     'pending_amount': max(MONEY_ZERO, (fee_plan.net_payable if fee_plan else MONEY_ZERO) - already_paid),
                     'inst_due_date_str': installment_due_date_str,
                     'adm_date_str': admission_date_str,
                     'sessions': sessions,
                     'branches': branches,
                     'courses': courses,
+                    'standard_in_courses': any(c.name == admission.standard for c in courses),
                     'can_delete': has_permission(current_user, 'can_delete_students'),
                     'total_enrollments_count': student.admissions.count(),
                     'form_error': err_txt,
@@ -4070,13 +5277,11 @@ def update_admission_view(request, student_id, admission_id):
             with transaction.atomic():
                 admission = StudentAdmission.objects.select_for_update().get(id=admission.id)
                 locked_valid_payments = admission.payments.filter(is_reversed=False)
-                locked_paid = sum((p.total_amount for p in locked_valid_payments), MONEY_ZERO)
+                locked_paid = sum((p.tuition_amount for p in locked_valid_payments), MONEY_ZERO)
                 if new_total_fees < locked_paid:
                     raise _ValidationAbort(
                         f"Total Agreed Fees (₹{new_total_fees:,.0f}) cannot be less than already collected payments (₹{locked_paid:,.0f})."
                     )
-                if student.admissions.filter(session=target_session).exclude(id=admission.id).exists():
-                    raise _ValidationAbort(f"Student is already enrolled in session '{target_session.name}'.")
                 if StudentAdmission.objects.filter(branch=target_branch, session=target_session, roll_number=roll_number).exclude(id=admission.id).exists():
                     raise _ValidationAbort(f"Roll number '{roll_number}' is already taken in {target_branch.name} for session {target_session.name}.")
 
@@ -4089,8 +5294,9 @@ def update_admission_view(request, student_id, admission_id):
                 admission.is_active = is_active
                 admission.save()
 
-                # Synchronize payments branch and session for consistency
+                # Synchronize payments & extra charges branch and session for consistency
                 admission.payments.all().update(branch=target_branch, session=target_session)
+                admission.extra_charges.all().update(branch=target_branch, session=target_session)
 
                 # Update FeePlan (locked)
                 locked_fp = FeePlan.objects.select_for_update().filter(admission=admission).first()
@@ -4130,13 +5336,13 @@ def update_admission_view(request, student_id, admission_id):
                 else:
                     remaining_target = fee_plan.net_payable
                     for idx, inst in enumerate(installments):
+                        alloc_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
                         if idx == len(installments) - 1:
-                            inst.amount_due = max(MONEY_ZERO, remaining_target)
+                            inst.amount_due = max(alloc_paid, max(MONEY_ZERO, remaining_target))
                             if parsed_due_date:
                                 inst.due_date = parsed_due_date
                             inst.save()
                         else:
-                            alloc_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
                             inst_target = max(alloc_paid, min(inst.amount_due, remaining_target))
                             inst.amount_due = inst_target
                             inst.save()
@@ -4186,12 +5392,13 @@ def batch_promote_modal_view(request):
         if not st or not is_user_authorized_for_student(current_user, st):
             continue
         adm = st.admissions.filter(is_active=True).order_by('-created_at').first() or st.admissions.order_by('-created_at').first()
-        fee_plan = getattr(adm, 'fee_plan', None) if adm else None
-        total_f = fee_plan.net_payable if fee_plan else MONEY_ZERO
-        paid = sum((p.total_amount for p in adm.payments.filter(is_reversed=False)), MONEY_ZERO) if adm else MONEY_ZERO
-        pending = max(MONEY_ZERO, total_f - paid)
+        _, tuition_pend, extra_pend, prior_pend, pending = _compute_promotion_pending_dues(st, adm)
         total_dues_across_selected += pending
         enrolled_session_set = {str(sid) for sid in st.admissions.values_list('session_id', flat=True)}
+        enrollments_list = [
+            {'session_id': str(a.session_id), 'standard': a.standard or ''}
+            for a in st.admissions.all()
+        ]
 
         selected_students.append({
             'id': st.id,
@@ -4202,6 +5409,7 @@ def batch_promote_modal_view(request):
             'pending_fees': pending,
             'enrolled_session_set': enrolled_session_set,
             'enrolled_session_ids': ','.join(sorted(enrolled_session_set)),
+            'enrollments_json': json.dumps(enrollments_list),
         })
 
     sessions = list(AcademicSession.objects.filter(isActive=True).order_by('-start_date'))
@@ -4279,6 +5487,7 @@ def batch_promote_view(request):
 
     promoted_count = 0
     skipped_list = []
+    same_course_warnings = []
 
     for s_id in student_ids:
         student = Student.objects.filter(id=s_id).first()
@@ -4293,11 +5502,6 @@ def batch_promote_view(request):
         prev_adm = student.admissions.filter(is_active=True).order_by('-created_at').first() or student.admissions.order_by('-created_at').first()
         if not prev_adm:
             skipped_list.append({'name': student.full_name, 'reason': 'No prior admission record found'})
-            continue
-
-        # Check if already admitted in target session
-        if student.admissions.filter(session=target_session).exists():
-            skipped_list.append({'name': student.full_name, 'reason': f'Already enrolled in {target_session.name}'})
             continue
 
         if current_user and current_user.is_branch_manager and has_permission(current_user, 'restricted_to_assigned_branch'):
@@ -4317,8 +5521,11 @@ def batch_promote_view(request):
                 Student.objects.select_for_update().get(id=student.id)
                 if target_branch:
                     Branch.objects.select_for_update().get(id=target_branch.id)
-                if student.admissions.filter(session=target_session).exists():
-                    raise _ValidationAbort(f'Already enrolled in {target_session.name}')
+
+                had_same_course = student.admissions.filter(
+                    session=target_session,
+                    standard__iexact=target_standard,
+                ).exists()
 
                 if base_roll and not base_roll.startswith('SC-') and not base_roll.endswith('-N') and not StudentAdmission.objects.filter(branch_id=branch_id, session=target_session, roll_number=base_roll).exists():
                     new_roll = base_roll[:50]
@@ -4350,6 +5557,13 @@ def batch_promote_view(request):
                     due_date=timezone.now(),
                     amount_due=default_total_fees,
                 )
+
+                if had_same_course:
+                    same_course_warnings.append({
+                        'name': student.full_name,
+                        'standard': target_standard,
+                        'roll_number': new_roll,
+                    })
         except _ValidationAbort as vexc:
             skipped_list.append({'name': student.full_name, 'reason': str(vexc)})
             continue
@@ -4361,11 +5575,14 @@ def batch_promote_view(request):
 
     if promoted_count > 0:
         invalidate_financial_cache()
+        invalidate_student_cache()
 
     result_summary = {
         'promoted_count': promoted_count,
         'skipped_count': len(skipped_list),
         'skipped_list': skipped_list,
+        'same_course_warnings': same_course_warnings,
+        'same_course_warning_count': len(same_course_warnings),
         'total_requested': len(student_ids),
         'target_standard': target_standard,
         'session_name': target_session.name,
@@ -4737,30 +5954,16 @@ def fee_collect_view(request):
             if refund_mode not in VALID_PAYMENT_MODES:
                 refund_mode = 'CASH'
 
-            formatted_reason = f"[REFUND via {refund_mode}] {reversal_reason or 'Fee refund requested'}"
-
             try:
-                with transaction.atomic():
-                    payment = Payment.objects.select_for_update().get(id=payment.id)
-                    if payment.is_reversed:
-                        raise _ValidationAbort(f"Receipt #{payment.receipt_number} is already refunded/voided.")
-                    payment.is_reversed = True
-                    payment.reversal_reason = formatted_reason
-                    payment.reversed_at = timezone.now()
-                    payment.reversed_by = current_user
-                    payment.updated_by = current_user
-                    payment.save()
-
-                    if payment.previous_due_id:
-                        pd = PreviousSessionDue.objects.select_for_update().get(id=payment.previous_due_id)
-                        pd.collected_amount = max(MONEY_ZERO, pd.collected_amount - payment.total_amount)
-                        pd.save()
+                payment = _reverse_payment_atomically(
+                    payment.id,
+                    current_user,
+                    refund_mode,
+                    reversal_reason,
+                )
             except _ValidationAbort as vexc:
                 messages.warning(request, str(vexc))
                 return redirect(f"{request.path}?tab=history")
-
-            invalidate_financial_cache()
-            invalidate_student_cache(payment.student_id)
 
             messages.success(
                 request,
@@ -4827,8 +6030,21 @@ def fee_collect_view(request):
                     prev_due_lookup['current_session_id'] = scope_s_id
                 get_object_or_404(PreviousSessionDue, **prev_due_lookup)
 
-                active_adm = student.admissions.filter(is_active=True).order_by('-created_at').first() or student.admissions.first()
-                target_branch = active_adm.branch if active_adm else Branch.objects.filter(is_active=True).first()
+                if _is_branch_restricted(current_user):
+                    active_adm = (
+                        student.admissions.filter(branch_id=current_user.branch_id, is_active=True).order_by('-created_at').first()
+                        or student.admissions.filter(branch_id=current_user.branch_id).order_by('-created_at').first()
+                    )
+                    target_branch = active_adm.branch if active_adm else (
+                        Branch.objects.filter(id=current_user.branch_id, is_active=True).first()
+                    )
+                else:
+                    active_adm = student.admissions.filter(is_active=True).order_by('-created_at').first() or student.admissions.first()
+                    target_branch = active_adm.branch if active_adm else Branch.objects.filter(is_active=True).first()
+
+                if not target_branch or not is_user_authorized_for_branch(current_user, target_branch.id):
+                    messages.error(request, "Access Denied: You cannot collect prior dues outside your assigned branch.")
+                    return redirect(f"{request.path}?tab=collect")
 
                 try:
                     with transaction.atomic():
@@ -4895,6 +6111,11 @@ def fee_collect_view(request):
                 if auto_whatsapp and target_phone:
                     b_brand = get_branch_branding(target_branch)
                     remaining_prev = max(MONEY_ZERO, prev_due.outstanding_amount - prev_due.collected_amount)
+                    other_dues, _, overall_pend = get_student_multi_session_dues_breakdown(
+                        student,
+                        exclude_previous_due_id=prev_due.id,
+                        current_balance=remaining_prev,
+                    )
                     rcpt_msg = build_receipt_whatsapp_message(
                         institute_name=b_brand['class_name'],
                         student_name=student.full_name,
@@ -4908,7 +6129,10 @@ def fee_collect_view(request):
                         reference_number=reference_number or '',
                         remaining_balance=float(remaining_prev),
                         branch_name=b_brand['branch_name'],
-                        helpline=b_brand['phone'] or inst_settings.get('whatsapp_sender_phone', '+91 98814 65883')
+                        helpline=b_brand['phone'] or inst_settings.get('whatsapp_sender_phone', '+91 98814 65883'),
+                        session_name=prev_due.original_session.name if prev_due.original_session else '',
+                        other_sessions_dues=other_dues,
+                        overall_pending=float(overall_pend),
                     )
                     disp_res = dispatch_whatsapp_message(
                         recipient=target_phone,
@@ -4949,111 +6173,24 @@ def fee_collect_view(request):
                     messages.error(request, str(exc))
                     return redirect(f"{request.path}?tab=collect&student_id={student.id}")
 
+            payment_scope = request.POST.get('payment_scope', 'COMBINED').strip().upper()
+            extra_charge_id = request.POST.get('extra_charge_id', '').strip() or None
+
             try:
-                with transaction.atomic():
-                    target_adm = StudentAdmission.objects.select_for_update().get(id=target_adm.id)
-                    fee_plan = FeePlan.objects.select_for_update().filter(admission=target_adm).first()
-                    net_payable = (fee_plan.net_payable if fee_plan else MONEY_ZERO).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
-
-                    if not allow_duplicate:
-                        five_mins_ago = timezone.now() - timedelta(minutes=5)
-                        dup = Payment.objects.filter(
-                            student=student,
-                            total_amount=amount,
-                            payment_mode=payment_mode,
-                            created_at__gte=five_mins_ago,
-                            is_reversed=False
-                        ).first()
-                        if dup:
-                            raise _ValidationAbort(('DUP', dup.receipt_number))
-
-                    already_paid = sum((p.total_amount for p in target_adm.payments.filter(is_reversed=False)), MONEY_ZERO)
-                    pending_due = max(MONEY_ZERO, (net_payable - already_paid).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP))
-
-                    if amount > pending_due:
-                        raise _ValidationAbort(
-                            f"Payment amount (₹{amount:,.0f}) exceeds remaining balance (₹{pending_due:,.0f}) for {target_adm.session.name}. Overpayment is prevented."
-                        )
-
-                    if fee_plan:
-                        if fee_plan.installments.count() == 0:
-                            Installment.objects.create(
-                                fee_plan=fee_plan,
-                                installment_no=1,
-                                label='Session Fee',
-                                due_date=timezone.now(),
-                                amount_due=net_payable,
-                            )
-                        installment_capacity = sum(
-                            max(
-                                MONEY_ZERO,
-                                inst.amount_due - sum(
-                                    (a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)),
-                                    MONEY_ZERO,
-                                ),
-                            )
-                            for inst in fee_plan.installments.select_for_update().all()
-                        )
-                        if amount > installment_capacity:
-                            last_inst = fee_plan.installments.order_by('installment_no').last()
-                            if last_inst:
-                                needed_cap = amount - installment_capacity
-                                last_inst.amount_due += needed_cap
-                                last_inst.save(update_fields=['amount_due'])
-
-                    receipt_no = generate_sequential_receipt_number(target_adm.branch, target_adm.session)
-                    payment = Payment.objects.create(
-                        student=student,
-                        branch=target_adm.branch,
-                        session=target_adm.session,
-                        admission=target_adm,
-                        receipt_number=receipt_no,
-                        total_amount=amount,
-                        payment_mode=payment_mode,
-                        payment_date=parsed_payment_date,
-                        reference_number=reference_number,
-                        notes=notes,
-                        received_by=current_user,
-                        created_by=current_user,
-                    )
-
-                    # Allocate payment across installments using FIFO
-                    if fee_plan:
-                        remaining_amount = amount
-                        for inst in fee_plan.installments.all().order_by('installment_no'):
-                            if remaining_amount <= 0:
-                                break
-                            inst_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
-                            needed = max(MONEY_ZERO, inst.amount_due - inst_paid)
-                            if needed > 0:
-                                alloc_now = min(remaining_amount, needed)
-                                PaymentAllocation.objects.create(
-                                    payment=payment,
-                                    installment=inst,
-                                    allocated_amount=alloc_now,
-                                )
-                                remaining_amount -= alloc_now
-
-                        if remaining_amount > MONEY_ZERO:
-                            last_inst = fee_plan.installments.order_by('installment_no').last()
-                            if last_inst:
-                                last_inst.amount_due += remaining_amount
-                                last_inst.save(update_fields=['amount_due'])
-                                PaymentAllocation.objects.create(
-                                    payment=payment,
-                                    installment=last_inst,
-                                    allocated_amount=remaining_amount,
-                                )
-                                remaining_amount = MONEY_ZERO
-
-                        # Update next promise due date if balance remains
-                        if next_due_datetime and (pending_due - amount) > 0:
-                            for inst in fee_plan.installments.all().order_by('installment_no'):
-                                inst_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
-                                if inst.amount_due > inst_paid:
-                                    inst.due_date = next_due_datetime
-                                    inst.save()
-                                    break
+                payment, remaining_after = _record_admission_and_extra_payment(
+                    student=student,
+                    target_adm=target_adm,
+                    amount=amount,
+                    payment_mode=payment_mode,
+                    parsed_payment_date=parsed_payment_date,
+                    reference_number=reference_number,
+                    notes=notes,
+                    next_due_datetime=next_due_datetime,
+                    current_user=current_user,
+                    payment_scope=payment_scope,
+                    extra_charge_id=extra_charge_id,
+                    allow_duplicate=allow_duplicate,
+                )
             except _ValidationAbort as vexc:
                 arg = vexc.args[0] if vexc.args else ''
                 if isinstance(arg, tuple) and arg[0] == 'DUP':
@@ -5065,9 +6202,9 @@ def fee_collect_view(request):
                 messages.error(request, str(arg))
                 return redirect(f"{request.path}?tab=collect&student_id={student.id}")
 
-            remaining_after = max(MONEY_ZERO, pending_due - amount)
+            receipt_no = payment.receipt_number
             invalidate_financial_cache()
-            invalidate_student_cache()
+            invalidate_student_cache(student.id)
 
             # Automatic WhatsApp Receipt Dispatch Trigger
             inst_settings = get_institute_settings_dict()
@@ -5078,7 +6215,12 @@ def fee_collect_view(request):
             target_phone = student.parent_phone or student.student_phone
             whatsapp_dispatched = False
             if auto_whatsapp and target_phone:
-                b_brand = get_branch_branding(target_adm.branch if target_adm else None)
+                b_brand = get_branch_branding(payment.branch or (target_adm.branch if target_adm else None))
+                other_dues, _, overall_pend = get_student_multi_session_dues_breakdown(
+                    student,
+                    exclude_admission_id=target_adm.id if target_adm else None,
+                    current_balance=remaining_after,
+                )
                 rcpt_msg = build_receipt_whatsapp_message(
                     institute_name=b_brand['class_name'],
                     student_name=student.full_name,
@@ -5092,7 +6234,10 @@ def fee_collect_view(request):
                     reference_number=reference_number or '',
                     remaining_balance=float(remaining_after),
                     branch_name=b_brand['branch_name'],
-                    helpline=b_brand['phone'] or inst_settings.get('whatsapp_sender_phone', '+91 98814 65883')
+                    helpline=b_brand['phone'] or inst_settings.get('whatsapp_sender_phone', '+91 98814 65883'),
+                    session_name=payment.session.name if payment.session else (target_adm.session.name if target_adm and target_adm.session else ''),
+                    other_sessions_dues=other_dues,
+                    overall_pending=float(overall_pend),
                 )
                 disp_res = dispatch_whatsapp_message(
                     recipient=target_phone,
@@ -5115,6 +6260,8 @@ def fee_collect_view(request):
     student_id = request.GET.get('student_id')
     admission_id = request.GET.get('admission_id')
     previous_due_id = request.GET.get('previous_due_id')
+    extra_charge_id = request.GET.get('extra_charge_id', '').strip() or None
+    requested_scope = request.GET.get('scope', '').strip().upper()
     prefill_amount = request.GET.get('amount', '')
     confirm_duplicate = request.GET.get('confirm_duplicate') == 'true'
     open_receipt_id = request.GET.get('open_receipt')
@@ -5128,23 +6275,39 @@ def fee_collect_view(request):
     target_previous_due = None
     all_admissions = []
     installments_data = []
+    pending_extra_charges = []
+    session_extra_charges = []
+    payment_scope = 'COMBINED'
+    extra_scope_pending = MONEY_ZERO
+    combined_pending = MONEY_ZERO
+    target_previous_due_remaining = MONEY_ZERO
     fee_summary = {
-        'total_fees': 0.0,
-        'paid_fees': 0.0,
-        'pending_fees': 0.0,
-        'other_sessions_pending': 0.0,
-        'previous_dues_pending': 0.0,
-        'overall_pending': 0.0,
-        'lifetime_total_fees': 0.0,
-        'lifetime_paid_fees': 0.0,
-        'lifetime_pending_fees': 0.0,
+        'total_fees': MONEY_ZERO,
+        'net_payable': MONEY_ZERO,
+        'net_session_fees': MONEY_ZERO,
+        'tuition_paid': MONEY_ZERO,
+        'tuition_pending': MONEY_ZERO,
+        'session_extra_total': MONEY_ZERO,
+        'session_extra_paid': MONEY_ZERO,
+        'session_extra_pending': MONEY_ZERO,
+        'total_paid': MONEY_ZERO,
+        'paid_fees': MONEY_ZERO,
+        'session_pending': MONEY_ZERO,
+        'pending_fees': MONEY_ZERO,
+        'other_sessions_pending': MONEY_ZERO,
+        'previous_dues_pending': MONEY_ZERO,
+        'overall_pending': MONEY_ZERO,
+        'lifetime_total_fees': MONEY_ZERO,
+        'lifetime_paid_fees': MONEY_ZERO,
+        'lifetime_pending_fees': MONEY_ZERO,
     }
     amount_in_words = ''
 
     if student_id:
         selected_student = Student.objects.filter(id=student_id).prefetch_related(
             'admissions__branch', 'admissions__session', 'admissions__fee_plan__installments__allocations__payment',
-            'previous_dues__original_session', 'previous_dues__current_session', 'payments'
+            'previous_dues__original_session', 'previous_dues__current_session', 'payments',
+            'extra_charges__category', 'extra_charges__admission', 'extra_charges__session',
         ).first()
         if selected_student and not is_user_authorized_for_student(current_user, selected_student):
             messages.error(request, "Access Denied: You are not authorized to collect fees for students outside your assigned branch.")
@@ -5167,17 +6330,6 @@ def fee_collect_view(request):
                 'payments', 'fee_plan__installments', 'fee_plan__installments__allocations__payment'
             ).order_by('-created_at')
             all_admissions = list(admissions_qs)
-            for adm in all_admissions:
-                adm_fp = getattr(adm, 'fee_plan', None)
-                adm_tot = adm_fp.net_payable if adm_fp and adm_fp.net_payable else MONEY_ZERO
-                adm_payments = [p for p in adm.payments.all() if not p.is_reversed]
-                adm_paid = sum((p.total_amount for p in adm_payments), MONEY_ZERO)
-                adm_pend = max(MONEY_ZERO, adm_tot - adm_paid)
-                adm.adm_total = adm_tot
-                adm.adm_paid = adm_paid
-                adm.adm_pending = adm_pend
-                adm.is_selected = bool(target_admission and adm.id == target_admission.id)
-                adm.is_latest = bool(all_admissions and adm == all_admissions[0])
 
             if previous_due_id:
                 previous_due_filter = {'id': previous_due_id}
@@ -5187,37 +6339,61 @@ def fee_collect_view(request):
                     previous_due_filter['current_session_id'] = scope_s_id
                 target_previous_due = selected_student.previous_dues.filter(**previous_due_filter).first()
 
-            fp = getattr(target_admission, 'fee_plan', None) if target_admission else None
-            tot_f = fp.net_payable if fp else MONEY_ZERO
-            paid_f = sum((p.total_amount for p in target_admission.payments.all() if not p.is_reversed), MONEY_ZERO) if target_admission else MONEY_ZERO
-            pend_f = max(MONEY_ZERO, tot_f - paid_f)
+            if target_previous_due:
+                target_previous_due_remaining = max(
+                    MONEY_ZERO,
+                    (target_previous_due.outstanding_amount or MONEY_ZERO) - (target_previous_due.collected_amount or MONEY_ZERO)
+                )
+            else:
+                target_previous_due_remaining = MONEY_ZERO
 
-            all_prev_dues = selected_student.previous_dues.all()
-            all_prev_total = sum((d.outstanding_amount for d in all_prev_dues), MONEY_ZERO)
-            all_prev_collected = sum((d.collected_amount for d in all_prev_dues), MONEY_ZERO)
-            all_prev_pending = sum((d.pending_amount for d in all_prev_dues), MONEY_ZERO)
+            financials = _build_student_profile_financials(
+                selected_student,
+                current_adm=target_admission,
+                admissions_list=all_admissions,
+                scope_s_id=scope_s_id,
+            )
+            fee_summary = financials['fee_summary']
+            session_extra_charges = financials['current_extra_charges']
+            unassigned_extra_charges = financials['unassigned_extra_charges']
 
-            # Consolidated multi-session & historical financial metrics
-            lifetime_total_fees = sum((adm.adm_total for adm in all_admissions), MONEY_ZERO) + all_prev_total
-            lifetime_paid_fees = sum((adm.adm_paid for adm in all_admissions), MONEY_ZERO) + all_prev_collected
-            lifetime_pending_fees = sum((adm.adm_pending for adm in all_admissions), MONEY_ZERO) + all_prev_pending
-            other_sessions_pending = max(MONEY_ZERO, lifetime_pending_fees - pend_f)
+            eligible_extra_charges = (
+                list(session_extra_charges) + list(unassigned_extra_charges)
+                if target_admission
+                else list(unassigned_extra_charges)
+            )
+            pending_extra_charges = [c for c in eligible_extra_charges if c.balance_remaining > MONEY_ZERO]
 
-            fee_summary = {
-                'total_fees': tot_f,
-                'paid_fees': paid_f,
-                'pending_fees': pend_f,
-                'other_sessions_pending': other_sessions_pending,
-                'previous_dues_pending': all_prev_pending,
-                'overall_pending': lifetime_pending_fees,
-                'lifetime_total_fees': lifetime_total_fees,
-                'lifetime_paid_fees': lifetime_paid_fees,
-                'lifetime_pending_fees': lifetime_pending_fees,
-            }
+            tuition_pend = fee_summary.get('tuition_pending', MONEY_ZERO)
+            extra_scope_pending = sum((c.balance_remaining for c in pending_extra_charges), MONEY_ZERO)
+            combined_pending = tuition_pend + extra_scope_pending
+
+            if requested_scope in ('COMBINED', 'TUITION', 'EXTRA_CHARGE'):
+                payment_scope = requested_scope
+            elif extra_charge_id:
+                payment_scope = 'EXTRA_CHARGE'
+            elif tuition_pend <= MONEY_ZERO and extra_scope_pending > MONEY_ZERO:
+                payment_scope = 'EXTRA_CHARGE'
+            elif extra_scope_pending <= MONEY_ZERO:
+                payment_scope = 'TUITION'
+            else:
+                payment_scope = 'COMBINED'
 
             if not prefill_amount:
-                if pend_f > 0:
-                    prefill_amount = str(int(pend_f))
+                if target_previous_due and target_previous_due_remaining > MONEY_ZERO:
+                    default_amt = target_previous_due_remaining
+                elif payment_scope == 'EXTRA_CHARGE':
+                    if extra_charge_id:
+                        matched_ch = next((c for c in pending_extra_charges if str(c.id) == str(extra_charge_id)), None)
+                        default_amt = matched_ch.balance_remaining if matched_ch else extra_scope_pending
+                    else:
+                        default_amt = extra_scope_pending
+                elif payment_scope == 'TUITION':
+                    default_amt = tuition_pend
+                else:
+                    default_amt = combined_pending
+                if default_amt > MONEY_ZERO:
+                    prefill_amount = str(int(default_amt)) if default_amt == int(default_amt) else f"{default_amt:.2f}"
 
             if prefill_amount:
                 try:
@@ -5225,11 +6401,12 @@ def fee_collect_view(request):
                 except Exception:
                     pass
 
+            fp = getattr(target_admission, 'fee_plan', None) if target_admission else None
             if fp:
                 for inst in sorted(fp.installments.all(), key=lambda x: x.installment_no):
                     inst_paid = sum(a.allocated_amount for a in inst.allocations.all() if not a.payment.is_reversed)
                     inst_bal = max(MONEY_ZERO, inst.amount_due - inst_paid)
-                    is_cleared = inst_bal <= 0 or pend_f <= 0
+                    is_cleared = inst_bal <= 0 or tuition_pend <= 0
                     status = 'PAID' if is_cleared else inst.status
                     installments_data.append({
                         'installment': inst,
@@ -5242,12 +6419,22 @@ def fee_collect_view(request):
     # History Tab Assembly
     payments_qs = Payment.objects.select_related(
         'student', 'branch', 'session', 'admission', 'previous_due', 'received_by', 'created_by', 'reversed_by'
-    ).prefetch_related('allocations__installment').order_by('-payment_date', '-created_at')
+    ).prefetch_related('allocations__installment', 'extra_charge_allocations__extra_charge__category').order_by('-payment_date', '-created_at')
 
     # Filters with Scope Isolation
     scope_b_id, scope_s_id, scope_b, scope_s = get_active_scope(request)
     q_search = request.GET.get('q', '').strip()
     filter_mode = request.GET.get('payment_mode', 'ALL')
+    raw_head = request.GET.get('head', 'ALL').strip().upper()
+    if raw_head in ('TUITION', 'TUITION_ONLY', 'FEE_PLAN', 'INSTALLMENT'):
+        filter_head = 'TUITION'
+    elif raw_head in ('EXTRA', 'EXTRA_ONLY', 'EXTRA_CHARGE', 'EXTRA_CHARGES', 'ADDON', 'ADDONS'):
+        filter_head = 'EXTRA'
+    elif raw_head in ('COMBINED', 'MIXED'):
+        filter_head = 'COMBINED'
+    else:
+        filter_head = 'ALL'
+
     if current_user and current_user.is_branch_manager and has_permission(current_user, 'restricted_to_assigned_branch'):
         filter_branch = scope_b_id
     else:
@@ -5268,6 +6455,19 @@ def fee_collect_view(request):
         payments_qs = payments_qs.filter(session_id=filter_session)
     if filter_mode and filter_mode != 'ALL':
         payments_qs = payments_qs.filter(payment_mode=filter_mode)
+    if filter_head == 'TUITION':
+        payments_qs = payments_qs.filter(
+            Q(extra_charge_amount__isnull=True) |
+            Q(extra_charge_amount__lte=MONEY_ZERO) |
+            Q(total_amount__gt=Coalesce(F('extra_charge_amount'), Value(MONEY_ZERO)))
+        )
+    elif filter_head == 'EXTRA':
+        payments_qs = payments_qs.filter(extra_charge_amount__gt=MONEY_ZERO)
+    elif filter_head == 'COMBINED':
+        payments_qs = payments_qs.filter(
+            extra_charge_amount__gt=MONEY_ZERO,
+            total_amount__gt=Coalesce(F('extra_charge_amount'), Value(MONEY_ZERO))
+        )
 
     if date_from:
         try:
@@ -5335,9 +6535,27 @@ def fee_collect_view(request):
                 session_name_label = s_match.name
 
         today_str = timezone.now().strftime("%d_%b_%Y")
+        split_head_arg = filter_head if filter_head in ('TUITION', 'EXTRA') else 'COMBINED'
+        for p in export_payments:
+            sp = _split_payment_by_head(p, split_head_arg)
+            p.report_head_type = sp['head_type']
+            p.report_head_label = sp['head_label']
+            p.report_tuition_amount = sp['tuition_amount']
+            p.report_extra_amount = sp['extra_amount']
+            p.report_effective_amount = sp['effective_amount']
+            p.report_extra_items = sp['extra_items_summary']
+
+        head_label_map = {
+            'ALL': 'All Fee Heads (Tuition + Extra)',
+            'TUITION': 'Tuition Fees Only',
+            'EXTRA': 'Extra Charges & Add-ons Only',
+            'COMBINED': 'Combined Receipts (Tuition + Extra)',
+        }
         meta = {
             'branch_name': branch_name_label,
             'session_name': session_name_label,
+            'head': filter_head,
+            'head_label': head_label_map.get(filter_head, 'All Fee Heads'),
         }
 
         if export_type == 'excel':
@@ -5375,18 +6593,52 @@ def fee_collect_view(request):
     except Exception:
         page_obj = paginator.get_page(1)
 
+    split_head_arg = filter_head if filter_head in ('TUITION', 'EXTRA') else 'COMBINED'
+    for p in page_obj:
+        sp = _split_payment_by_head(p, split_head_arg)
+        p.report_head_type = sp['head_type']
+        p.report_head_label = sp['head_label']
+        p.report_tuition_amount = sp['tuition_amount']
+        p.report_extra_amount = sp['extra_amount']
+        p.report_effective_amount = sp['effective_amount']
+        p.report_extra_items = sp['extra_items_summary']
+
     local_now = timezone.localtime()
     local_today = local_now.date()
     start_of_today = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
     end_of_today = local_now.replace(hour=23, minute=59, second=59, microsecond=999999)
 
-    total_collected_sum = payments_qs.filter(is_reversed=False).aggregate(tot=Sum('total_amount'))['tot'] or MONEY_ZERO
-    today_payments_qs = payments_qs.filter(
-        is_reversed=False
-    ).filter(
+    active_history_qs = payments_qs.filter(is_reversed=False)
+    aggs_all = active_history_qs.aggregate(
+        tot_full=Coalesce(Sum('total_amount'), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+        tot_tuition=Coalesce(Sum(F('total_amount') - Coalesce(F('extra_charge_amount'), Value(MONEY_ZERO))), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+        tot_extra=Coalesce(Sum(Coalesce(F('extra_charge_amount'), Value(MONEY_ZERO))), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+    )
+    today_payments_qs = active_history_qs.filter(
         Q(payment_date__range=[start_of_today, end_of_today]) | Q(payment_date__date=local_today)
     ).distinct()
-    today_collected_sum = today_payments_qs.aggregate(tot=Sum('total_amount'))['tot'] or MONEY_ZERO
+    aggs_today = today_payments_qs.aggregate(
+        tot_full=Coalesce(Sum('total_amount'), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+        tot_tuition=Coalesce(Sum(F('total_amount') - Coalesce(F('extra_charge_amount'), Value(MONEY_ZERO))), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+        tot_extra=Coalesce(Sum(Coalesce(F('extra_charge_amount'), Value(MONEY_ZERO))), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2))),
+    )
+
+    if filter_head == 'TUITION':
+        total_collected_sum = aggs_all['tot_tuition'] or MONEY_ZERO
+        today_collected_sum = aggs_today['tot_tuition'] or MONEY_ZERO
+        total_tuition_sum = total_collected_sum
+        total_extra_sum = MONEY_ZERO
+    elif filter_head == 'EXTRA':
+        total_collected_sum = aggs_all['tot_extra'] or MONEY_ZERO
+        today_collected_sum = aggs_today['tot_extra'] or MONEY_ZERO
+        total_tuition_sum = MONEY_ZERO
+        total_extra_sum = total_collected_sum
+    else:
+        total_collected_sum = aggs_all['tot_full'] or MONEY_ZERO
+        today_collected_sum = aggs_today['tot_full'] or MONEY_ZERO
+        total_tuition_sum = aggs_all['tot_tuition'] or MONEY_ZERO
+        total_extra_sum = aggs_all['tot_extra'] or MONEY_ZERO
+
     total_receipts_count = payments_qs.count()
     reversed_receipts_count = payments_qs.filter(is_reversed=True).count()
 
@@ -5396,18 +6648,27 @@ def fee_collect_view(request):
         'student_id': student_id,
         'target_admission': target_admission,
         'target_previous_due': target_previous_due,
+        'target_previous_due_remaining': target_previous_due_remaining,
         'all_admissions': all_admissions,
         'prefill_amount': prefill_amount,
         'confirm_duplicate': confirm_duplicate,
         'amount_in_words': amount_in_words,
         'fee_summary': fee_summary,
         'installments_data': installments_data,
+        'pending_extra_charges': pending_extra_charges,
+        'session_extra_charges': session_extra_charges,
+        'payment_scope': payment_scope,
+        'selected_extra_charge_id': extra_charge_id or '',
+        'extra_scope_pending': extra_scope_pending,
+        'combined_pending': combined_pending,
         'payments': page_obj,
         'page_obj': page_obj,
         'paginator': paginator,
         'open_receipt_id': open_receipt_id,
         'kpis': {
             'total_collected': total_collected_sum,
+            'total_tuition': total_tuition_sum,
+            'total_extra': total_extra_sum,
             'today_collected': today_collected_sum,
             'total_receipts': total_receipts_count,
             'reversed_receipts': reversed_receipts_count,
@@ -5418,6 +6679,7 @@ def fee_collect_view(request):
         'filters': {
             'q': q_search,
             'payment_mode': filter_mode,
+            'head': filter_head,
             'branch_id': filter_branch,
             'session_id': filter_session,
             'date_from': date_from,
@@ -5453,18 +6715,50 @@ def collect_fee_modal_view(request, student_id):
 
     # Multi-session data for student
     admissions_qs = student.admissions.select_related('branch', 'session', 'fee_plan').prefetch_related(
-        'payments', 'fee_plan__installments'
+        'payments', 'fee_plan__installments', 'fee_plan__installments__allocations__payment'
     ).order_by('-created_at')
     all_admissions = list(admissions_qs)
 
-    for adm in all_admissions:
-        adm_fp = getattr(adm, 'fee_plan', None)
-        adm_tot = adm_fp.net_payable if adm_fp and adm_fp.net_payable else MONEY_ZERO
-        adm_payments = [p for p in adm.payments.all() if not p.is_reversed]
-        adm_paid = sum((p.total_amount for p in adm_payments), MONEY_ZERO)
-        adm.adm_total = adm_tot
-        adm.adm_paid = adm_paid
-        adm.adm_pending = max(MONEY_ZERO, adm_tot - adm_paid)
+    def _compute_modal_scope_context(target_adm_obj, requested_scope='', extra_charge_id_val=None):
+        fin = _build_student_profile_financials(
+            student,
+            current_adm=target_adm_obj,
+            admissions_list=all_admissions,
+        )
+        fs = fin['fee_summary']
+        sess_charges = fin['current_extra_charges']
+        unass_charges = fin['unassigned_extra_charges']
+        eligible = (
+            list(sess_charges) + list(unass_charges)
+            if target_adm_obj
+            else list(unass_charges)
+        )
+        pend_extra_list = [c for c in eligible if c.balance_remaining > MONEY_ZERO]
+        t_pend = fs['tuition_pending']
+        e_pend = sum((c.balance_remaining for c in pend_extra_list), MONEY_ZERO)
+        comb_pend = t_pend + e_pend
+        req_sc = str(requested_scope or '').strip().upper()
+        ex_id = str(extra_charge_id_val or '').strip() or None
+        if req_sc in ('COMBINED', 'TUITION', 'EXTRA_CHARGE'):
+            p_scope = req_sc
+        elif ex_id:
+            p_scope = 'EXTRA_CHARGE'
+        elif t_pend <= MONEY_ZERO and e_pend > MONEY_ZERO:
+            p_scope = 'EXTRA_CHARGE'
+        elif e_pend <= MONEY_ZERO:
+            p_scope = 'TUITION'
+        else:
+            p_scope = 'COMBINED'
+        return {
+            'fin': fin,
+            'fs': fs,
+            'pend_extra_list': pend_extra_list,
+            'tuition_pending': t_pend,
+            'extra_scope_pending': e_pend,
+            'combined_pending': comb_pend,
+            'payment_scope': p_scope,
+            'extra_charge_id': ex_id or '',
+        }
 
     if request.method == 'POST':
         admission_id = request.POST.get('admission_id')
@@ -5479,18 +6773,10 @@ def collect_fee_modal_view(request, student_id):
             messages.error(request, "Access Denied: You cannot collect fees outside your assigned branch.")
             return redirect('students_list')
 
-        for adm in all_admissions:
-            adm.is_selected = bool(target_adm and adm.id == target_adm.id)
-
-        fee_plan = getattr(target_adm, 'fee_plan', None) if target_adm else None
-        tot_f = fee_plan.net_payable if fee_plan else MONEY_ZERO
-        already_paid = sum((p.total_amount for p in target_adm.payments.filter(is_reversed=False)), MONEY_ZERO) if target_adm else MONEY_ZERO
-        pending_due = max(MONEY_ZERO, tot_f - already_paid)
-
-        all_prev_dues = student.previous_dues.all()
-        all_prev_pending = sum((d.pending_amount for d in all_prev_dues), MONEY_ZERO)
-        overall_pending = sum((adm.adm_pending for adm in all_admissions), MONEY_ZERO) + all_prev_pending
-        other_sessions_pending = max(MONEY_ZERO, overall_pending - pending_due)
+        requested_scope = request.POST.get('payment_scope', '').strip().upper()
+        extra_charge_id = request.POST.get('extra_charge_id', '').strip() or None
+        scope_ctx = _compute_modal_scope_context(target_adm, requested_scope, extra_charge_id)
+        fs = scope_ctx['fs']
 
         amount_str = request.POST.get('amount', '').strip()
         payment_mode = request.POST.get('payment_mode', 'UPI').strip().upper()
@@ -5539,11 +6825,22 @@ def collect_fee_modal_view(request, student_id):
                 'student': student,
                 'current_admission': target_adm,
                 'all_admissions': all_admissions,
-                'agreed_fees': tot_f,
-                'paid_fees': already_paid,
-                'pending_fees': pending_due,
-                'other_sessions_pending': other_sessions_pending,
-                'overall_pending': overall_pending,
+                'agreed_fees': fs['net_session_fees'],
+                'paid_fees': fs['total_paid'],
+                'pending_fees': fs['session_pending'],
+                'tuition_agreed': fs['net_payable'],
+                'tuition_paid': fs['tuition_paid'],
+                'tuition_pending': scope_ctx['tuition_pending'],
+                'session_extra_total': fs['session_extra_total'],
+                'session_extra_paid': fs['session_extra_paid'],
+                'session_extra_pending': fs['session_extra_pending'],
+                'extra_scope_pending': scope_ctx['extra_scope_pending'],
+                'combined_pending': scope_ctx['combined_pending'],
+                'pending_extra_charges': scope_ctx['pend_extra_list'],
+                'payment_scope': scope_ctx['payment_scope'],
+                'selected_extra_charge_id': scope_ctx['extra_charge_id'],
+                'other_sessions_pending': fs['other_sessions_pending'],
+                'overall_pending': fs['overall_pending'],
                 'amount_to_pay': amount_str,
                 'form_error': err_msg,
             }
@@ -5552,92 +6849,32 @@ def collect_fee_modal_view(request, student_id):
         if form_error:
             return _render_modal_error(form_error)
 
-        if not target_adm:
+        if not target_adm and scope_ctx['payment_scope'] != 'EXTRA_CHARGE':
             return _render_modal_error("Student has no active enrollment record for fee collection.")
 
         current_user = _resolve_current_user(request)
 
         try:
-            with transaction.atomic():
-                target_adm = StudentAdmission.objects.select_for_update().get(id=target_adm.id)
-                fee_plan = FeePlan.objects.select_for_update().filter(admission=target_adm).first()
-                tot_f = (fee_plan.net_payable if fee_plan else MONEY_ZERO).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
-                already_paid = sum((p.total_amount for p in target_adm.payments.filter(is_reversed=False)), MONEY_ZERO)
-                pending_due = max(MONEY_ZERO, (tot_f - already_paid).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP))
-
-                if amount > pending_due:
-                    raise _ValidationAbort(
-                        f"Amount ₹{amount:,.0f} exceeds pending session due of ₹{pending_due:,.0f} for {target_adm.session.name}."
-                    )
-
-                receipt_no = generate_sequential_receipt_number(target_adm.branch, target_adm.session)
-                payment = Payment.objects.create(
-                    student=student,
-                    branch=target_adm.branch,
-                    session=target_adm.session,
-                    admission=target_adm,
-                    receipt_number=receipt_no,
-                    total_amount=amount,
-                    payment_mode=payment_mode,
-                    payment_date=parsed_payment_date,
-                    reference_number=reference_number,
-                    notes=notes,
-                    received_by=current_user,
-                    created_by=current_user,
-                )
-
-                # Allocate across installments using FIFO
-                if fee_plan:
-                    if fee_plan.installments.count() == 0:
-                        Installment.objects.create(
-                            fee_plan=fee_plan,
-                            installment_no=1,
-                            label='Session Fee',
-                            due_date=timezone.now(),
-                            amount_due=fee_plan.net_payable,
-                        )
-                    remaining_amount = amount
-                    for inst in fee_plan.installments.select_for_update().all().order_by('installment_no'):
-                        if remaining_amount <= 0:
-                            break
-                        inst_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
-                        needed = max(MONEY_ZERO, inst.amount_due - inst_paid)
-                        if needed > 0:
-                            alloc_now = min(remaining_amount, needed)
-                            PaymentAllocation.objects.create(
-                                payment=payment,
-                                installment=inst,
-                                allocated_amount=alloc_now,
-                            )
-                            remaining_amount -= alloc_now
-
-                    # If remaining amount exists due to unadjusted installments, expand the last installment
-                    if remaining_amount > MONEY_ZERO:
-                        last_inst = fee_plan.installments.order_by('installment_no').last()
-                        if last_inst:
-                            last_inst.amount_due += remaining_amount
-                            last_inst.save(update_fields=['amount_due'])
-                            PaymentAllocation.objects.create(
-                                payment=payment,
-                                installment=last_inst,
-                                allocated_amount=remaining_amount,
-                            )
-                            remaining_amount = MONEY_ZERO
-
-                    # Update next due date if specified
-                    if next_due_datetime and (pending_due - amount) > 0:
-                        for inst in fee_plan.installments.all().order_by('installment_no'):
-                            inst_paid = sum((a.allocated_amount for a in inst.allocations.filter(payment__is_reversed=False)), MONEY_ZERO)
-                            if inst.amount_due > inst_paid:
-                                inst.due_date = next_due_datetime
-                                inst.save()
-                                break
+            payment, remaining_after = _record_admission_and_extra_payment(
+                student=student,
+                target_adm=target_adm,
+                amount=amount,
+                payment_mode=payment_mode,
+                parsed_payment_date=parsed_payment_date,
+                reference_number=reference_number,
+                notes=notes,
+                next_due_datetime=next_due_datetime,
+                current_user=current_user,
+                payment_scope=scope_ctx['payment_scope'],
+                extra_charge_id=scope_ctx['extra_charge_id'],
+                allow_duplicate=True,
+            )
         except _ValidationAbort as vexc:
             return _render_modal_error(str(vexc))
 
-        remaining_after = max(MONEY_ZERO, pending_due - amount)
+        receipt_no = payment.receipt_number
         invalidate_financial_cache()
-        invalidate_student_cache()
+        invalidate_student_cache(student.id)
 
         # Automatic WhatsApp Receipt Dispatch Trigger
         inst_settings = get_institute_settings_dict()
@@ -5649,7 +6886,12 @@ def collect_fee_modal_view(request, student_id):
         whatsapp_url = None
         target_phone = student.parent_phone or student.student_phone
         if target_phone:
-            b_brand = get_branch_branding(target_adm.branch if target_adm else None)
+            b_brand = get_branch_branding(payment.branch or (target_adm.branch if target_adm else None))
+            other_dues, _, overall_pend = get_student_multi_session_dues_breakdown(
+                student,
+                exclude_admission_id=target_adm.id if target_adm else None,
+                current_balance=remaining_after,
+            )
             rcpt_msg = build_receipt_whatsapp_message(
                 institute_name=b_brand['class_name'],
                 student_name=student.full_name,
@@ -5663,7 +6905,10 @@ def collect_fee_modal_view(request, student_id):
                 reference_number=reference_number or '',
                 remaining_balance=float(remaining_after),
                 branch_name=b_brand['branch_name'],
-                helpline=b_brand['phone'] or inst_settings.get('whatsapp_sender_phone', '+91 98814 65883')
+                helpline=b_brand['phone'] or inst_settings.get('whatsapp_sender_phone', '+91 98814 65883'),
+                session_name=payment.session.name if payment.session else (target_adm.session.name if target_adm and target_adm.session else ''),
+                other_sessions_dues=other_dues,
+                overall_pending=float(overall_pend),
             )
             whatsapp_url = generate_whatsapp_url(target_phone, rcpt_msg)
             if auto_whatsapp:
@@ -5682,6 +6927,8 @@ def collect_fee_modal_view(request, student_id):
             'current_admission': target_adm,
             'all_admissions': all_admissions,
             'payment': payment,
+            'allocations': list(payment.allocations.select_related('installment').all()),
+            'extra_allocations': list(payment.extra_charge_allocations.select_related('extra_charge', 'extra_charge__category').all()),
             'amount_paid': amount,
             'remaining_after': remaining_after,
             'whatsapp_dispatched': whatsapp_dispatched,
@@ -5693,6 +6940,8 @@ def collect_fee_modal_view(request, student_id):
     # GET Request
     admission_id = request.GET.get('admission_id')
     initial_amount = request.GET.get('amount')
+    extra_charge_id = request.GET.get('extra_charge_id', '').strip() or None
+    requested_scope = request.GET.get('scope', '').strip().upper()
 
     target_adm = None
     if admission_id:
@@ -5702,32 +6951,44 @@ def collect_fee_modal_view(request, student_id):
     if target_adm and not is_user_authorized_for_branch(current_user, target_adm.branch_id):
         return HttpResponse('<div class="p-6 text-rose-600 font-bold text-center">Access Denied: You cannot collect fees for enrollments outside your assigned branch.</div>', status=403)
 
-    for adm in all_admissions:
-        adm.is_selected = bool(target_adm and adm.id == target_adm.id)
-
-    fp = getattr(target_adm, 'fee_plan', None) if target_adm else None
-    tot_f = fp.net_payable if fp else MONEY_ZERO
-    paid_f = sum((p.total_amount for p in target_adm.payments.filter(is_reversed=False)), MONEY_ZERO) if target_adm else MONEY_ZERO
-    pend_f = max(MONEY_ZERO, tot_f - paid_f)
-
-    all_prev_dues = student.previous_dues.all()
-    all_prev_pending = sum((d.pending_amount for d in all_prev_dues), MONEY_ZERO)
-    overall_pending = sum((adm.adm_pending for adm in all_admissions), MONEY_ZERO) + all_prev_pending
-    other_sessions_pending = max(MONEY_ZERO, overall_pending - pend_f)
+    scope_ctx = _compute_modal_scope_context(target_adm, requested_scope, extra_charge_id)
+    fs = scope_ctx['fs']
+    pend_extra_list = scope_ctx['pend_extra_list']
+    p_scope = scope_ctx['payment_scope']
 
     amount_to_pay = initial_amount
     if not amount_to_pay or amount_to_pay == '0':
-        amount_to_pay = pend_f
+        if p_scope == 'EXTRA_CHARGE':
+            if extra_charge_id:
+                matched_ch = next((c for c in pend_extra_list if str(c.id) == str(extra_charge_id)), None)
+                amount_to_pay = matched_ch.balance_remaining if matched_ch else scope_ctx['extra_scope_pending']
+            else:
+                amount_to_pay = scope_ctx['extra_scope_pending']
+        elif p_scope == 'TUITION':
+            amount_to_pay = scope_ctx['tuition_pending']
+        else:
+            amount_to_pay = scope_ctx['combined_pending']
 
     context = {
         'student': student,
         'current_admission': target_adm,
         'all_admissions': all_admissions,
-        'agreed_fees': tot_f,
-        'paid_fees': paid_f,
-        'pending_fees': pend_f,
-        'other_sessions_pending': other_sessions_pending,
-        'overall_pending': overall_pending,
+        'agreed_fees': fs['net_session_fees'],
+        'paid_fees': fs['total_paid'],
+        'pending_fees': fs['session_pending'],
+        'tuition_agreed': fs['net_payable'],
+        'tuition_paid': fs['tuition_paid'],
+        'tuition_pending': scope_ctx['tuition_pending'],
+        'session_extra_total': fs['session_extra_total'],
+        'session_extra_paid': fs['session_extra_paid'],
+        'session_extra_pending': fs['session_extra_pending'],
+        'extra_scope_pending': scope_ctx['extra_scope_pending'],
+        'combined_pending': scope_ctx['combined_pending'],
+        'pending_extra_charges': pend_extra_list,
+        'payment_scope': p_scope,
+        'selected_extra_charge_id': scope_ctx['extra_charge_id'],
+        'other_sessions_pending': fs['other_sessions_pending'],
+        'overall_pending': fs['overall_pending'],
         'amount_to_pay': amount_to_pay,
     }
     return render(request, 'modals/collect_fee_modal.html', context)
@@ -5751,7 +7012,9 @@ def api_student_fee_search_view(request):
         branch_id = request.GET.get('branch_id') or scope_b_id
     session_id = request.GET.get('session_id') or scope_s_id
 
-    admissions = StudentAdmission.objects.filter(is_active=True).select_related('student', 'branch', 'session', 'fee_plan').prefetch_related('payments')
+    admissions = StudentAdmission.objects.filter(is_active=True).select_related(
+        'student', 'branch', 'session', 'fee_plan'
+    ).prefetch_related('payments', 'student__admissions', 'student__extra_charges')
 
     if branch_id and branch_id != 'ALL':
         admissions = admissions.filter(branch_id=branch_id)
@@ -5772,8 +7035,14 @@ def api_student_fee_search_view(request):
     results = []
     for adm in admissions[:15]:
         tot = adm.fee_plan.net_payable if hasattr(adm, 'fee_plan') else MONEY_ZERO
-        paid = sum(p.total_amount for p in adm.payments.filter(is_reversed=False))
-        pending = max(MONEY_ZERO, tot - paid)
+        paid = sum((p.tuition_amount for p in adm.payments.all() if not p.is_reversed), MONEY_ZERO)
+        tuition_pend = max(MONEY_ZERO, tot - paid)
+        stud_adms = sorted(adm.student.admissions.all(), key=lambda a: a.created_at, reverse=True)
+        by_adm_ex, unass_ex, _ = _partition_student_extra_charges(adm.student, stud_adms)
+        is_latest = bool(stud_adms and stud_adms[0].id == adm.id)
+        adm_ex = list(by_adm_ex.get(adm.id, [])) + (list(unass_ex) if is_latest else [])
+        _, _, ex_pend = _sum_extra_charges(adm_ex)
+        pending = tuition_pend + ex_pend
         results.append({
             'student_id': adm.student.id,
             'admission_id': adm.id,
@@ -5806,6 +7075,7 @@ def payment_receipt_modal_view(request, payment_id):
         return HttpResponse('<div class="p-6 text-rose-600 font-bold text-center">Access Denied: You cannot view receipts outside your assigned branch.</div>', status=403)
 
     allocations = payment.allocations.select_related('installment').all()
+    extra_allocations = payment.extra_charge_allocations.select_related('extra_charge', 'extra_charge__category').all()
 
     # Remaining balance for this admission or previous due as of when receipt was issued
     remaining_balance = get_payment_point_in_time_balance(payment)
@@ -5817,6 +7087,15 @@ def payment_receipt_modal_view(request, payment_id):
     target_phone = payment.student.parent_phone or payment.student.student_phone
     b_brand = get_branch_branding(payment.branch)
     if target_phone:
+        p_session_name = (
+            payment.session.name if payment.session else (payment.admission.session.name if payment.admission and payment.admission.session else '')
+        )
+        other_dues, _, overall_pend = get_student_multi_session_dues_breakdown(
+            payment.student,
+            exclude_admission_id=payment.admission_id,
+            exclude_previous_due_id=payment.previous_due_id,
+            current_balance=remaining_balance,
+        )
         msg = build_receipt_whatsapp_message(
             institute_name=b_brand['class_name'],
             student_name=payment.student.full_name,
@@ -5831,12 +7110,16 @@ def payment_receipt_modal_view(request, payment_id):
             remaining_balance=remaining_balance,
             branch_name=b_brand['branch_name'],
             helpline=b_brand['phone'],
+            session_name=p_session_name,
+            other_sessions_dues=other_dues,
+            overall_pending=float(overall_pend),
         )
         whatsapp_url = generate_whatsapp_url(target_phone, msg)
 
     context = {
         'payment': payment,
         'allocations': allocations,
+        'extra_allocations': extra_allocations,
         'remaining_balance': remaining_balance,
         'amount_in_words': amount_in_words,
         'whatsapp_url': whatsapp_url,
@@ -5867,6 +7150,7 @@ def payment_receipt_print_view(request, payment_id):
         return redirect('fee_collect')
 
     allocations = payment.allocations.select_related('installment').all()
+    extra_allocations = payment.extra_charge_allocations.select_related('extra_charge', 'extra_charge__category').all()
 
     remaining_balance = get_payment_point_in_time_balance(payment)
 
@@ -5881,6 +7165,15 @@ def payment_receipt_print_view(request, payment_id):
     target_phone = payment.student.parent_phone or payment.student.student_phone
     b_brand = get_branch_branding(payment.branch)
     if target_phone:
+        p_session_name = (
+            payment.session.name if payment.session else (payment.admission.session.name if payment.admission and payment.admission.session else '')
+        )
+        other_dues, _, overall_pend = get_student_multi_session_dues_breakdown(
+            payment.student,
+            exclude_admission_id=payment.admission_id,
+            exclude_previous_due_id=payment.previous_due_id,
+            current_balance=remaining_balance,
+        )
         msg = build_receipt_whatsapp_message(
             institute_name=b_brand['class_name'],
             student_name=payment.student.full_name,
@@ -5895,12 +7188,16 @@ def payment_receipt_print_view(request, payment_id):
             remaining_balance=remaining_balance,
             branch_name=b_brand['branch_name'],
             helpline=b_brand['phone'],
+            session_name=p_session_name,
+            other_sessions_dues=other_dues,
+            overall_pending=float(overall_pend),
         )
         whatsapp_url = generate_whatsapp_url(target_phone, msg)
 
     context = {
         'payment': payment,
         'allocations': allocations,
+        'extra_allocations': extra_allocations,
         'remaining_balance': remaining_balance,
         'amount_in_words': amount_in_words,
         'current_mode': current_mode,
@@ -5960,38 +7257,24 @@ def payment_receipt_void_view(request, payment_id):
             messages.error(request, "A specific mandatory reason is required to refund/return collected fees.")
             return redirect(next_url)
 
-        formatted_reason = f"[REFUND via {refund_mode}] {reversal_reason}"
-
         try:
-            with transaction.atomic():
-                payment = Payment.objects.select_for_update().get(id=payment.id)
-                if payment.is_reversed:
-                    raise _ValidationAbort(f"Receipt #{payment.receipt_number} has already been refunded/reversed.")
-                payment.is_reversed = True
-                payment.reversal_reason = formatted_reason
-                payment.reversed_at = timezone.now()
-                payment.reversed_by = current_user
-                payment.updated_by = current_user
-                payment.save()
-
-                if payment.previous_due_id:
-                    pd = PreviousSessionDue.objects.select_for_update().get(id=payment.previous_due_id)
-                    pd.collected_amount = max(MONEY_ZERO, pd.collected_amount - payment.total_amount)
-                    pd.save()
+            payment = _reverse_payment_atomically(
+                payment.id,
+                current_user,
+                refund_mode,
+                reversal_reason,
+            )
         except _ValidationAbort as vexc:
             if wants_json:
                 return JsonResponse({'success': False, 'error': str(vexc)}, status=400)
             messages.warning(request, str(vexc))
             return redirect(next_url)
 
-        invalidate_financial_cache()
-        invalidate_student_cache(payment.student_id)
-
         msg = (
             f"Receipt #{payment.receipt_number} of ₹{payment.total_amount:,.0f} has been refunded/returned via {refund_mode}. "
             f"Student pending dues have been increased by ₹{payment.total_amount:,.0f}."
         )
-        if request.headers.get('Accept') == 'application/json':
+        if wants_json:
             return JsonResponse({'success': True, 'message': msg})
 
         messages.success(request, msg)
@@ -6025,8 +7308,15 @@ def fees_dues_view(request):
                 return redirect('fees_dues')
             installment_id = request.POST.get('installment_id')
             new_date_str = request.POST.get('due_date', '').strip()
+            if installment_id and str(installment_id).startswith(('ex_', 'prev_', 'comb_')):
+                messages.warning(request, "Due date extension is only applicable to Tuition Fee Installments.")
+                return redirect(request.get_full_path())
             if installment_id and new_date_str:
-                inst = get_object_or_404(Installment.objects.select_related('fee_plan__admission'), id=installment_id)
+                try:
+                    inst = get_object_or_404(Installment.objects.select_related('fee_plan__admission'), id=installment_id)
+                except (ValueError, Exception):
+                    messages.warning(request, "Selected due record is not an editable tuition installment.")
+                    return redirect(request.get_full_path())
                 adm = getattr(getattr(inst, 'fee_plan', None), 'admission', None)
                 if not adm or not is_user_authorized_for_branch(current_user, adm.branch_id):
                     messages.error(request, "Access Denied: You cannot update installments outside your assigned branch.")
@@ -6056,6 +7346,18 @@ def fees_dues_view(request):
         session_filter = scope_s_id
 
     standard_filter = request.GET.get('standard', 'ALL')
+    raw_due_head = request.GET.get('due_head', 'ALL').strip().upper()
+    if raw_due_head in ('TUITION', 'TUITION_ONLY', 'FEE_PLAN', 'INSTALLMENT'):
+        due_head = 'TUITION'
+    elif raw_due_head in ('EXTRA', 'EXTRA_ONLY', 'EXTRA_CHARGE', 'EXTRA_CHARGES', 'ADDON', 'ADDONS'):
+        due_head = 'EXTRA'
+    else:
+        due_head = 'ALL'
+    raw_view_mode = request.GET.get('view_mode', 'INDIVIDUAL').strip().upper()
+    if raw_view_mode in ('COMBINED', 'STUDENT', 'STUDENT_WISE', 'CONSOLIDATED'):
+        view_mode = 'COMBINED'
+    else:
+        view_mode = 'INDIVIDUAL'
     date_preset = request.GET.get('date_preset', 'ALL').upper()
     start_date_str = request.GET.get('start_date', '').strip()
     end_date_str = request.GET.get('end_date', '').strip()
@@ -6083,6 +7385,13 @@ def fees_dues_view(request):
         'fee_plan__installments__allocations__payment',
         'student__previous_dues',
         'student__previous_dues__original_session',
+        'student__admissions__session',
+        'student__admissions__fee_plan',
+        'student__admissions__payments',
+        'student__extra_charges',
+        'student__extra_charges__category',
+        'student__extra_charges__branch',
+        'student__extra_charges__session',
     )
 
     if branch_filter and branch_filter != 'ALL':
@@ -6093,14 +7402,15 @@ def fees_dues_view(request):
         adm_query = adm_query.filter(standard=standard_filter)
 
     today = timezone.localtime().date()
-    
-    dues_cache_key = build_cache_key('dues', f"raw_{branch_filter}_{session_filter}_{standard_filter}_{today}")
+
+    dues_cache_key = build_cache_key('dues', f"raw_v5_{branch_filter}_{session_filter}_{standard_filter}_{today}")
     cached_dues_data = safe_cache_get(dues_cache_key)
 
     if cached_dues_data is not None:
-        raw_dues, kpis = cached_dues_data
+        raw_dues, _cached_kpis = cached_dues_data
     else:
         raw_dues = []
+        visited_ex_ids = set()
 
         for adm in adm_query:
             student = adm.student
@@ -6118,9 +7428,33 @@ def fees_dues_view(request):
             # Check session fee plan and actual pending for this student
             has_fee_plan = hasattr(adm, 'fee_plan')
             student_session_fee = adm.fee_plan.net_payable if has_fee_plan else MONEY_ZERO
-            student_session_paid = sum((p.total_amount for p in adm.payments.all() if not p.is_reversed), MONEY_ZERO)
+            student_session_paid = sum((p.tuition_amount for p in adm.payments.all() if not p.is_reversed), MONEY_ZERO)
             student_session_pending = max(MONEY_ZERO, student_session_fee - student_session_paid)
-            student_overall_pending = student_session_pending + prev_dues_pending
+
+            all_stud_adms = sorted(student.admissions.all(), key=lambda a: a.created_at, reverse=True)
+            is_latest_adm = bool(all_stud_adms and all_stud_adms[0].id == adm.id)
+            by_adm_ex, unass_ex, _ = _partition_student_extra_charges(student, all_stud_adms)
+            unass_filtered = [
+                c for c in unass_ex
+                if (not branch_filter or branch_filter == 'ALL' or not c.branch_id or str(c.branch_id) == str(branch_filter))
+                and (not session_filter or session_filter == 'ALL' or not c.session_id or str(c.session_id) == str(session_filter))
+            ]
+            adm_ex_charges = list(by_adm_ex.get(adm.id, [])) + (unass_filtered if is_latest_adm else [])
+            for ch in adm_ex_charges:
+                visited_ex_ids.add(ch.id)
+            _, _, adm_ex_pend = _sum_extra_charges(adm_ex_charges)
+            adm_extra_items_summary = ', '.join(
+                _format_extra_charge_label(c)
+                for c in adm_ex_charges
+                if max(MONEY_ZERO, (c.amount or MONEY_ZERO) - (c.paid_amount or MONEY_ZERO)) > MONEY_ZERO
+            )
+            student_session_pending_with_extra = student_session_pending + adm_ex_pend
+
+            other_sessions_dues, other_sessions_total, student_overall_pending = get_student_multi_session_dues_breakdown(
+                student,
+                exclude_admission_id=adm.id,
+                current_balance=student_session_pending_with_extra,
+            )
 
             has_pending_installment = False
             if has_fee_plan and student_session_pending > MONEY_ZERO:
@@ -6156,6 +7490,9 @@ def fees_dues_view(request):
                         'id': inst.id,
                         'installment_id': inst.id,
                         'installment_no': inst.installment_no,
+                        'due_type': 'TUITION',
+                        'due_type_label': 'Tuition Fee',
+                        'collect_scope': 'TUITION',
                         'label': inst.label,
                         'due_date': inst_date,
                         'due_date_iso': inst_date.strftime('%Y-%m-%d') if inst_date else '',
@@ -6179,8 +7516,12 @@ def fees_dues_view(request):
                         'standard': adm.standard or '—',
                         'parent_phone': student.parent_phone or '—',
                         'student_phone': student.student_phone or '—',
-                        'session_pending_amount': student_session_pending,
-                        'previous_dues_pending': prev_dues_pending,
+                        'session_pending_amount': student_session_pending_with_extra,
+                        'tuition_pending_amount': student_session_pending,
+                        'extra_pending_amount': adm_ex_pend,
+                        'extra_items_summary': adm_extra_items_summary,
+                        'previous_dues_pending': other_sessions_total,
+                        'other_sessions_dues': other_sessions_dues,
                         'overall_pending_amount': student_overall_pending,
                         'whatsapp_url': None,
                     })
@@ -6195,7 +7536,11 @@ def fees_dues_view(request):
                     raw_dues.append({
                         'id': f"prev_{pd.id}",
                         'installment_id': f"prev_{pd.id}",
+                        'previous_due_id': pd.id,
                         'installment_no': 0,
+                        'due_type': 'PREVIOUS_DUE',
+                        'due_type_label': 'Prior Dues',
+                        'collect_scope': 'PREVIOUS_DUE',
                         'label': f"Prior Dues ({orig_session_name})",
                         'due_date': pd_date,
                         'due_date_iso': pd_date.strftime('%Y-%m-%d') if pd_date else '',
@@ -6219,32 +7564,294 @@ def fees_dues_view(request):
                         'standard': adm.standard or '—',
                         'parent_phone': student.parent_phone or '—',
                         'student_phone': student.student_phone or '—',
-                        'session_pending_amount': student_session_pending,
-                        'previous_dues_pending': pd_bal,
+                        'session_pending_amount': student_session_pending_with_extra,
+                        'tuition_pending_amount': student_session_pending,
+                        'extra_pending_amount': adm_ex_pend,
+                        'extra_items_summary': adm_extra_items_summary,
+                        'previous_dues_pending': other_sessions_total or pd_bal,
+                        'other_sessions_dues': other_sessions_dues,
                         'overall_pending_amount': student_overall_pending,
                         'whatsapp_url': None,
                     })
 
-        # 4. Global KPI Aggregations (across all raw dues before status/date filtering)
-        overdue_list = [d for d in raw_dues if d['status'] == 'OVERDUE']
-        due_today_list = [d for d in raw_dues if d['status'] == 'DUE']
-        partial_list = [d for d in raw_dues if d['status'] == 'PARTIAL']
-        upcoming_list = [d for d in raw_dues if d['status'] == 'UPCOMING']
+            # Pending Extra Charges & Add-ons for this admission / latest session
+            for ch in adm_ex_charges:
+                ch_amt = ch.amount or MONEY_ZERO
+                ch_paid = ch.paid_amount or MONEY_ZERO
+                ch_bal = max(MONEY_ZERO, ch_amt - ch_paid)
+                if ch_bal <= MONEY_ZERO:
+                    continue
+                ch_dt = ch.charge_date or ch.created_at
+                ch_date = (timezone.localtime(ch_dt).date() if timezone.is_aware(ch_dt) else ch_dt.date()) if ch_dt else today
+                days_od = max(0, (today - ch_date).days) if ch_date and today > ch_date else 0
+                if ch_date and today > ch_date:
+                    ch_status = 'OVERDUE'
+                elif ch_paid > MONEY_ZERO and ch_paid < ch_amt:
+                    ch_status = 'PARTIAL'
+                elif ch_date == today:
+                    ch_status = 'DUE'
+                else:
+                    ch_status = 'UPCOMING'
+                ex_label = _format_extra_charge_label(ch)
+                raw_dues.append({
+                    'id': f"ex_{ch.id}",
+                    'installment_id': f"ex_{ch.id}",
+                    'extra_charge_id': ch.id,
+                    'installment_no': 0,
+                    'due_type': 'EXTRA_CHARGE',
+                    'due_type_label': 'Extra Add-on',
+                    'collect_scope': 'EXTRA_CHARGE',
+                    'label': f"Extra: {ex_label}",
+                    'due_date': ch_date,
+                    'due_date_iso': ch_date.strftime('%Y-%m-%d') if ch_date else '',
+                    'due_date_str': ch_date.strftime('%Y-%m-%d') if ch_date else '',
+                    'due_date_formatted': ch_date.strftime('%d %b %Y') if ch_date else '—',
+                    'amount_due': ch_amt,
+                    'amount_paid': ch_paid,
+                    'balance_remaining': ch_bal,
+                    'status': ch_status,
+                    'days_overdue': days_od,
+                    'admission_id': adm.id,
+                    'branch_id': ch.branch_id or adm.branch_id,
+                    'branch_name': ch.branch.name if ch.branch else (adm.branch.name if adm.branch else '—'),
+                    'branch_phone': adm.branch.phone if adm.branch else '',
+                    'session_id': ch.session_id or adm.session_id,
+                    'session_name': ch.session.name if ch.session else (adm.session.name if adm.session else '—'),
+                    'student_id': student.id,
+                    'student_name': student.full_name,
+                    'student_code': student.student_code,
+                    'roll_number': adm.roll_number or '—',
+                    'standard': adm.standard or '—',
+                    'parent_phone': student.parent_phone or '—',
+                    'student_phone': student.student_phone or '—',
+                    'session_pending_amount': student_session_pending_with_extra,
+                    'tuition_pending_amount': student_session_pending,
+                    'extra_pending_amount': adm_ex_pend,
+                    'extra_items_summary': adm_extra_items_summary or ex_label,
+                    'previous_dues_pending': other_sessions_total,
+                    'other_sessions_dues': other_sessions_dues,
+                    'overall_pending_amount': student_overall_pending,
+                    'whatsapp_url': None,
+                })
 
-        kpis = {
-            'total_pending_amount': sum((d['balance_remaining'] for d in raw_dues), MONEY_ZERO),
-            'total_overdue_amount': sum((d['balance_remaining'] for d in overdue_list), MONEY_ZERO),
-            'overdue_count': len({d['student_id'] for d in overdue_list}),
-            'total_due_today_amount': sum((d['balance_remaining'] for d in due_today_list), MONEY_ZERO),
-            'due_today_count': len({d['student_id'] for d in due_today_list}),
-            'partial_count': len({d['student_id'] for d in partial_list}),
-            'upcoming_count': len({d['student_id'] for d in upcoming_list}),
-            'total_accounts': len({d['student_id'] for d in raw_dues}),
-        }
-        safe_cache_set(dues_cache_key, (raw_dues, kpis), TTL_DUES)
+        # Fallback for any pending unassigned Extra Charge on a student with no active admission matching adm_query
+        if standard_filter in (None, 'ALL'):
+            orphan_qs = StudentExtraCharge.objects.filter(
+                amount__gt=F('paid_amount')
+            ).exclude(id__in=visited_ex_ids).filter(
+                Q(admission__isnull=True) | Q(admission__is_active=True)
+            ).select_related('student', 'branch', 'session', 'category', 'admission')
+            if branch_filter and branch_filter != 'ALL':
+                orphan_qs = orphan_qs.filter(branch_id=branch_filter)
+            if session_filter and session_filter != 'ALL':
+                orphan_qs = orphan_qs.filter(session_id=session_filter)
+            for ch in orphan_qs:
+                ch_amt = ch.amount or MONEY_ZERO
+                ch_paid = ch.paid_amount or MONEY_ZERO
+                ch_bal = max(MONEY_ZERO, ch_amt - ch_paid)
+                if ch_bal <= MONEY_ZERO:
+                    continue
+                st = ch.student
+                adm = ch.admission
+                ch_dt = ch.charge_date or ch.created_at
+                ch_date = (timezone.localtime(ch_dt).date() if timezone.is_aware(ch_dt) else ch_dt.date()) if ch_dt else today
+                days_od = max(0, (today - ch_date).days) if ch_date and today > ch_date else 0
+                if ch_date and today > ch_date:
+                    ch_status = 'OVERDUE'
+                elif ch_paid > MONEY_ZERO and ch_paid < ch_amt:
+                    ch_status = 'PARTIAL'
+                elif ch_date == today:
+                    ch_status = 'DUE'
+                else:
+                    ch_status = 'UPCOMING'
+                ex_label = _format_extra_charge_label(ch)
+                raw_dues.append({
+                    'id': f"ex_{ch.id}",
+                    'installment_id': f"ex_{ch.id}",
+                    'extra_charge_id': ch.id,
+                    'installment_no': 0,
+                    'due_type': 'EXTRA_CHARGE',
+                    'due_type_label': 'Extra Add-on',
+                    'collect_scope': 'EXTRA_CHARGE',
+                    'label': f"Extra: {ex_label}",
+                    'due_date': ch_date,
+                    'due_date_iso': ch_date.strftime('%Y-%m-%d') if ch_date else '',
+                    'due_date_str': ch_date.strftime('%Y-%m-%d') if ch_date else '',
+                    'due_date_formatted': ch_date.strftime('%d %b %Y') if ch_date else '—',
+                    'amount_due': ch_amt,
+                    'amount_paid': ch_paid,
+                    'balance_remaining': ch_bal,
+                    'status': ch_status,
+                    'days_overdue': days_od,
+                    'admission_id': adm.id if adm else '',
+                    'branch_id': ch.branch_id or (adm.branch_id if adm else None),
+                    'branch_name': ch.branch.name if ch.branch else (adm.branch.name if adm and adm.branch else '—'),
+                    'branch_phone': adm.branch.phone if adm and adm.branch else '',
+                    'session_id': ch.session_id or (adm.session_id if adm else None),
+                    'session_name': ch.session.name if ch.session else (adm.session.name if adm and adm.session else '—'),
+                    'student_id': st.id,
+                    'student_name': st.full_name,
+                    'student_code': st.student_code,
+                    'roll_number': adm.roll_number if adm and adm.roll_number else '—',
+                    'standard': adm.standard if adm and adm.standard else 'General',
+                    'parent_phone': st.parent_phone or '—',
+                    'student_phone': st.student_phone or '—',
+                    'session_pending_amount': ch_bal,
+                    'tuition_pending_amount': MONEY_ZERO,
+                    'extra_pending_amount': ch_bal,
+                    'extra_items_summary': ex_label,
+                    'previous_dues_pending': MONEY_ZERO,
+                    'other_sessions_dues': [],
+                    'overall_pending_amount': ch_bal,
+                    'whatsapp_url': None,
+                })
+
+        safe_cache_set(dues_cache_key, (raw_dues, None), TTL_DUES)
+
+    # 4. Head-Scoped Subset + Optional Student-Wise Consolidation + Dynamic KPIs
+    if due_head == 'TUITION':
+        head_dues = [d for d in raw_dues if d.get('due_type') != 'EXTRA_CHARGE']
+    elif due_head == 'EXTRA':
+        head_dues = [d for d in raw_dues if d.get('due_type') == 'EXTRA_CHARGE']
+    else:
+        head_dues = list(raw_dues)
+
+    if view_mode == 'COMBINED':
+        grouped = {}
+        for d in head_dues:
+            g_key = (str(d.get('student_id')), str(d.get('admission_id') or ''))
+            grouped.setdefault(g_key, []).append(d)
+
+        scoped_dues = []
+        status_rank = {'OVERDUE': 4, 'DUE': 3, 'PARTIAL': 2, 'UPCOMING': 1}
+        for (st_id, adm_id), grp in grouped.items():
+            rep = grp[0]
+            tot_due = sum((x['amount_due'] for x in grp), MONEY_ZERO)
+            tot_paid = sum((x['amount_paid'] for x in grp), MONEY_ZERO)
+            tot_bal = sum((x['balance_remaining'] for x in grp), MONEY_ZERO)
+
+            tui_bal = sum((x['balance_remaining'] for x in grp if x.get('due_type') == 'TUITION'), MONEY_ZERO)
+            prev_bal = sum((x['balance_remaining'] for x in grp if x.get('due_type') == 'PREVIOUS_DUE'), MONEY_ZERO)
+            ext_bal = sum((x['balance_remaining'] for x in grp if x.get('due_type') == 'EXTRA_CHARGE'), MONEY_ZERO)
+
+            dates = [x['due_date'] for x in grp if x.get('due_date')]
+            min_date = min(dates) if dates else None
+            max_od = max((int(x.get('days_overdue') or 0) for x in grp), default=0)
+
+            best_status = max(grp, key=lambda x: status_rank.get(x.get('status'), 0)).get('status', 'DUE')
+            if tui_bal > MONEY_ZERO and ext_bal > MONEY_ZERO:
+                comb_type = 'COMBINED'
+                comb_type_label = 'Combined (Tuition + Extra)'
+            elif prev_bal > MONEY_ZERO and (tui_bal > MONEY_ZERO or ext_bal > MONEY_ZERO):
+                comb_type = 'COMBINED'
+                comb_type_label = 'Combined (+ Prior Dues)'
+            elif ext_bal > MONEY_ZERO:
+                comb_type = 'EXTRA_CHARGE'
+                comb_type_label = 'Extra Add-ons'
+            elif prev_bal > MONEY_ZERO:
+                comb_type = 'PREVIOUS_DUE'
+                comb_type_label = 'Prior Dues'
+            else:
+                comb_type = 'TUITION'
+                comb_type_label = 'Tuition Fee'
+
+            if due_head == 'TUITION':
+                c_scope = 'PREVIOUS_DUE' if (prev_bal > MONEY_ZERO and tui_bal <= MONEY_ZERO) else 'TUITION'
+            elif due_head == 'EXTRA':
+                c_scope = 'EXTRA_CHARGE'
+            elif prev_bal > MONEY_ZERO and tui_bal <= MONEY_ZERO and ext_bal <= MONEY_ZERO:
+                c_scope = 'PREVIOUS_DUE'
+            elif ext_bal > MONEY_ZERO and tui_bal <= MONEY_ZERO and prev_bal <= MONEY_ZERO:
+                c_scope = 'EXTRA_CHARGE'
+            elif tui_bal > MONEY_ZERO and ext_bal <= MONEY_ZERO and prev_bal <= MONEY_ZERO:
+                c_scope = 'TUITION'
+            else:
+                c_scope = 'COMBINED'
+
+            ex_rows = [x for x in grp if x.get('due_type') == 'EXTRA_CHARGE']
+            prev_rows = [x for x in grp if x.get('due_type') == 'PREVIOUS_DUE']
+
+            parts = []
+            if tui_bal > MONEY_ZERO:
+                parts.append(f"Tuition ₹{tui_bal:,.0f}")
+            if ext_bal > MONEY_ZERO:
+                parts.append(f"Extra ₹{ext_bal:,.0f}")
+            if prev_bal > MONEY_ZERO:
+                parts.append(f"Prior ₹{prev_bal:,.0f}")
+            lbl_str = " + ".join(parts) if parts else rep.get('label', 'Fee Balance')
+            if len(grp) > 1:
+                lbl_str = f"{len(grp)} Items ({lbl_str})"
+
+            scoped_dues.append({
+                'id': f"comb_{st_id}_{adm_id}",
+                'installment_id': rep.get('installment_id') if len(grp) == 1 and rep.get('due_type') == 'TUITION' else f"comb_{st_id}_{adm_id}",
+                'extra_charge_id': ex_rows[0].get('extra_charge_id') if (c_scope == 'EXTRA_CHARGE' and len(ex_rows) == 1) else None,
+                'previous_due_id': prev_rows[0].get('previous_due_id') if (c_scope == 'PREVIOUS_DUE' and len(prev_rows) == 1) else None,
+                'installment_no': 0,
+                'due_type': comb_type,
+                'due_type_label': comb_type_label,
+                'collect_scope': c_scope,
+                'can_edit_due_date': (len(grp) == 1 and rep.get('due_type') == 'TUITION'),
+                'items_count': len(grp),
+                'tuition_part_balance': tui_bal,
+                'extra_part_balance': ext_bal,
+                'prior_part_balance': prev_bal,
+                'label': lbl_str,
+                'due_date': min_date,
+                'due_date_iso': min_date.strftime('%Y-%m-%d') if min_date else '',
+                'due_date_str': min_date.strftime('%Y-%m-%d') if min_date else '',
+                'due_date_formatted': min_date.strftime('%d %b %Y') if min_date else rep.get('due_date_formatted', '—'),
+                'amount_due': tot_due,
+                'amount_paid': tot_paid,
+                'balance_remaining': tot_bal,
+                'status': best_status,
+                'days_overdue': max_od,
+                'admission_id': rep.get('admission_id'),
+                'branch_id': rep.get('branch_id'),
+                'branch_name': rep.get('branch_name'),
+                'branch_phone': rep.get('branch_phone'),
+                'session_id': rep.get('session_id'),
+                'session_name': rep.get('session_name'),
+                'student_id': rep.get('student_id'),
+                'student_name': rep.get('student_name'),
+                'student_code': rep.get('student_code'),
+                'roll_number': rep.get('roll_number'),
+                'standard': rep.get('standard'),
+                'parent_phone': rep.get('parent_phone'),
+                'student_phone': rep.get('student_phone'),
+                'session_pending_amount': rep.get('session_pending_amount'),
+                'tuition_pending_amount': rep.get('tuition_pending_amount'),
+                'extra_pending_amount': rep.get('extra_pending_amount'),
+                'extra_items_summary': rep.get('extra_items_summary', ''),
+                'previous_dues_pending': rep.get('previous_dues_pending'),
+                'other_sessions_dues': rep.get('other_sessions_dues'),
+                'overall_pending_amount': rep.get('overall_pending_amount'),
+                'whatsapp_url': None,
+            })
+    else:
+        scoped_dues = list(head_dues)
+
+    overdue_list = [d for d in scoped_dues if d['status'] == 'OVERDUE']
+    due_today_list = [d for d in scoped_dues if d['status'] == 'DUE']
+    partial_list = [d for d in scoped_dues if d['status'] == 'PARTIAL']
+    upcoming_list = [d for d in scoped_dues if d['status'] == 'UPCOMING']
+
+    kpis = {
+        'total_pending_amount': sum((d['balance_remaining'] for d in scoped_dues), MONEY_ZERO),
+        'tuition_pending_amount': sum((d['balance_remaining'] for d in raw_dues if d.get('due_type') != 'EXTRA_CHARGE'), MONEY_ZERO),
+        'extra_pending_amount': sum((d['balance_remaining'] for d in raw_dues if d.get('due_type') == 'EXTRA_CHARGE'), MONEY_ZERO),
+        'total_overdue_amount': sum((d['balance_remaining'] for d in overdue_list), MONEY_ZERO),
+        'overdue_count': len({d['student_id'] for d in overdue_list}),
+        'total_due_today_amount': sum((d['balance_remaining'] for d in due_today_list), MONEY_ZERO),
+        'due_today_count': len({d['student_id'] for d in due_today_list}),
+        'partial_count': len({d['student_id'] for d in partial_list}),
+        'upcoming_count': len({d['student_id'] for d in upcoming_list}),
+        'total_accounts': len({d['student_id'] for d in scoped_dues}),
+        'total_rows': len(scoped_dues),
+    }
 
     # 5. Filter Pipeline
-    filtered_dues = list(raw_dues)
+    filtered_dues = list(scoped_dues)
 
     # Status Filter
     if status_filter != 'ALL':
@@ -6292,9 +7899,10 @@ def fees_dues_view(request):
         tokens = search_query.lower().split()
         def matches_search(item):
             target = " ".join([
-                item['student_name'], item['roll_number'], item['student_code'],
-                item['standard'], item['parent_phone'], item['branch_name'],
-                item['session_name'], item['label']
+                item.get('student_name', ''), item.get('roll_number', ''), item.get('student_code', ''),
+                item.get('standard', ''), item.get('parent_phone', ''), item.get('branch_name', ''),
+                item.get('session_name', ''), item.get('label', ''), item.get('due_type_label', ''),
+                item.get('extra_items_summary', '')
             ]).lower()
             return all(tok in target for tok in tokens)
         filtered_dues = [d for d in filtered_dues if matches_search(d)]
@@ -6311,6 +7919,8 @@ def fees_dues_view(request):
             return d['branch_name'].lower()
         elif sort_field == 'session':
             return d['session_name'].lower()
+        elif sort_field == 'feeHead':
+            return (d.get('due_type_label') or '').lower()
         elif sort_field == 'dueDate':
             return d['due_date'] or datetime.max.date()
         elif sort_field == 'parentPhone':
@@ -6339,10 +7949,22 @@ def fees_dues_view(request):
             messages.error(request, "Access Denied: You do not have permission to export pending dues statements.")
             return HttpResponse("Access Denied: You do not have permission to export pending dues statements.", status=403)
 
+    due_head_label_map = {
+        'ALL': 'All Fee Heads (Tuition + Extra)',
+        'TUITION': 'Tuition & Prior Dues Only',
+        'EXTRA': 'Extra Charges & Add-ons Only',
+    }
+    due_head_label = due_head_label_map.get(due_head, 'All Fee Heads')
+    view_mode_label = 'Student-Wise Combined' if view_mode == 'COMBINED' else 'Itemized Register'
+
     if export_type == 'excel':
         meta = {
             'branch_name': meta_branch,
             'session_name': meta_session,
+            'due_head': due_head,
+            'due_head_label': due_head_label,
+            'view_mode': view_mode,
+            'view_mode_label': view_mode_label,
         }
         excel_bytes = export_dues_to_excel(filtered_dues, meta)
         filename = f"Sutawane_Classes_Pending_Dues_{today.strftime('%Y%m%d')}.xlsx"
@@ -6355,6 +7977,10 @@ def fees_dues_view(request):
             'institute_name': 'Sutawane Classes',
             'branch_name': meta_branch,
             'session_name': meta_session,
+            'due_head': due_head,
+            'due_head_label': due_head_label,
+            'view_mode': view_mode,
+            'view_mode_label': view_mode_label,
         }
         pdf_bytes = export_dues_to_pdf(filtered_dues, meta)
         filename = f"Sutawane_Classes_Pending_Dues_{today.strftime('%Y%m%d')}.pdf"
@@ -6394,6 +8020,10 @@ def fees_dues_view(request):
                     branch_name=b_brand['branch_name'] if b_brand['branch_name'] != 'Central Campus' else (d['branch_name'] if d['branch_name'] != '—' else ''),
                     session_name=d['session_name'] if d['session_name'] != '—' else '',
                     helpline=b_brand['phone'] or d.get('branch_phone') or '',
+                    other_sessions_dues=d.get('other_sessions_dues'),
+                    tuition_pending_amount=d.get('tuition_pending_amount'),
+                    extra_pending_amount=d.get('extra_pending_amount'),
+                    extra_items_summary=d.get('extra_items_summary', ''),
                 )
                 d['whatsapp_url'] = generate_whatsapp_url(d['parent_phone'], msg)
 
@@ -6408,6 +8038,8 @@ def fees_dues_view(request):
     has_active_filters = bool(
         search_query or
         status_filter != 'ALL' or
+        due_head != 'ALL' or
+        view_mode != 'INDIVIDUAL' or
         branch_filter != 'ALL' or
         session_filter != 'ALL' or
         standard_filter != 'ALL' or
@@ -6428,6 +8060,8 @@ def fees_dues_view(request):
         'filters': {
             'q': search_query,
             'status': status_filter,
+            'due_head': due_head,
+            'view_mode': view_mode,
             'branch_id': branch_filter,
             'session_id': session_filter,
             'standard': standard_filter,
@@ -7132,8 +8766,14 @@ def financial_reports_view(request):
         selected_session_id = scope_s_id
 
     active_tab = request.GET.get('tab', 'SESSION_AUDIT').upper()
-    if active_tab not in ('SESSION_AUDIT', 'PAYMENT_MODES', 'EXPENSE_CATEGORIES', 'STATEMENT_DIRECTORY'):
+    if active_tab not in ('SESSION_AUDIT', 'PAYMENT_MODES', 'EXPENSE_CATEGORIES', 'EXTRA_CHARGES', 'STATEMENT_DIRECTORY'):
         active_tab = 'SESSION_AUDIT'
+
+    active_head = normalize_report_head(request.GET.get('head', 'COMBINED'))
+    ec_status_filter = request.GET.get('ec_status', 'ALL').strip().upper()
+    if ec_status_filter not in ('ALL', 'PENDING', 'PAID'):
+        ec_status_filter = 'ALL'
+    ec_category_filter = request.GET.get('ec_category', 'ALL').strip() or 'ALL'
 
     # Target session resolution
     target_session = None
@@ -7148,7 +8788,7 @@ def financial_reports_view(request):
 
     # 1. SESSION AUDIT DATA
     if active_tab == 'SESSION_AUDIT':
-        audit_cache_key = build_cache_key('reports', f"audit_{selected_branch_id}_{selected_session_id}")
+        audit_cache_key = build_cache_key('reports', f"audit_v2_{selected_branch_id}_{selected_session_id}_{active_head}")
         cached_audit = safe_cache_get(audit_cache_key)
         if cached_audit is not None:
             session_audit_data = cached_audit
@@ -7158,6 +8798,12 @@ def financial_reports_view(request):
             total_fees_agreed = MONEY_ZERO
             total_collections = MONEY_ZERO
             total_pending_dues = MONEY_ZERO
+            tuition_agreed = MONEY_ZERO
+            tuition_realized = MONEY_ZERO
+            tuition_pending = MONEY_ZERO
+            extra_agreed = MONEY_ZERO
+            extra_realized = MONEY_ZERO
+            extra_pending = MONEY_ZERO
             collection_efficiency = 0.0
             total_expenses = MONEY_ZERO
             net_surplus = MONEY_ZERO
@@ -7165,33 +8811,36 @@ def financial_reports_view(request):
             branch_breakdown = []
             standard_breakdown = []
             monthly_trend = []
+            extra_categories_breakdown = []
             trend_totals = {
                 'collections': MONEY_ZERO,
+                'tuitionCollections': MONEY_ZERO,
+                'extraCollections': MONEY_ZERO,
                 'expenses': MONEY_ZERO,
                 'net': MONEY_ZERO,
                 'net_abs': MONEY_ZERO,
                 'activeMonthsCount': 0,
                 'totalMonthsCount': 0,
             }
-    
+
             if target_session or selected_session_id == 'ALL':
                 adm_qs = StudentAdmission.objects.all().select_related('student', 'branch', 'fee_plan')
                 if target_session:
                     adm_qs = adm_qs.filter(session=target_session)
                 if selected_branch_id != 'ALL':
                     adm_qs = adm_qs.filter(branch_id=selected_branch_id)
-                
+
                 admissions = list(adm_qs)
                 active_admissions = [a for a in admissions if a.is_active]
                 archived_admissions = [a for a in admissions if not a.is_active]
-    
+
                 plan_fees_agreed = sum(
-                    (a.fee_plan.net_payable if hasattr(a, 'fee_plan') and a.fee_plan and a.fee_plan.net_payable is not None 
+                    (a.fee_plan.net_payable if hasattr(a, 'fee_plan') and a.fee_plan and a.fee_plan.net_payable is not None
                      else (a.fee_plan.total_fees if hasattr(a, 'fee_plan') and a.fee_plan else MONEY_ZERO)
                      for a in active_admissions),
                     MONEY_ZERO
                 )
-    
+
                 prev_dues_qs = PreviousSessionDue.objects.filter(student__admissions__in=active_admissions).distinct()
                 if target_session:
                     prev_dues_qs = prev_dues_qs.filter(current_session=target_session)
@@ -7203,7 +8852,7 @@ def financial_reports_view(request):
                 prev_dues_pending = max(MONEY_ZERO, prev_dues_total - prev_dues_collected)
 
                 # All-Sessions consolidates across every historical admission, so avoid double-counting carried debt
-                total_fees_agreed = (plan_fees_agreed + prev_dues_total) if target_session else plan_fees_agreed
+                tuition_agreed = (plan_fees_agreed + prev_dues_total) if target_session else plan_fees_agreed
 
                 pay_qs = Payment.objects.filter(
                     is_reversed=False,
@@ -7215,21 +8864,51 @@ def financial_reports_view(request):
                 if selected_branch_id != 'ALL':
                     pay_qs = pay_qs.filter(branch_id=selected_branch_id)
                 payments = list(pay_qs)
-                total_collections = sum((p.total_amount for p in payments), MONEY_ZERO)
+
+                tuition_realized = sum((p.tuition_amount for p in payments), MONEY_ZERO)
+                extra_receipted_realized = sum(((p.extra_charge_amount or MONEY_ZERO) for p in payments), MONEY_ZERO)
 
                 # Scope paid mapping to active admissions for calculating true pending dues
                 active_adm_ids = {a.id for a in active_admissions}
                 paid_per_adm = dict(
-                    pay_qs.filter(admission_id__in=active_adm_ids).values('admission_id').annotate(tot=Sum('total_amount')).values_list('admission_id', 'tot')
+                    pay_qs.filter(admission_id__in=active_adm_ids).values('admission_id').annotate(
+                        tot=Coalesce(Sum(F('total_amount') - F('extra_charge_amount')), Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)))
+                    ).values_list('admission_id', 'tot')
                 )
                 plan_pending_dues = sum(
                     (max(MONEY_ZERO, (a.fee_plan.net_payable if (hasattr(a, 'fee_plan') and a.fee_plan and a.fee_plan.net_payable is not None) else (a.fee_plan.total_fees if hasattr(a, 'fee_plan') and a.fee_plan else MONEY_ZERO)) - paid_per_adm.get(a.id, MONEY_ZERO))
                      for a in active_admissions),
                     MONEY_ZERO
                 )
-                total_pending_dues = (plan_pending_dues + prev_dues_pending) if target_session else plan_pending_dues
+                tuition_pending = (plan_pending_dues + prev_dues_pending) if target_session else plan_pending_dues
+
+                ex_data = _get_scoped_extra_charges_data(
+                    branch_id=selected_branch_id,
+                    session_id=selected_session_id,
+                    target_session=target_session,
+                    allowed_branch_ids={b.id for b in branches} if selected_branch_id == 'ALL' else None,
+                )
+                extra_agreed = ex_data['summary']['totalBilled']
+                extra_legacy_realized = ex_data['summary']['legacyPaid']
+                extra_realized = extra_receipted_realized + extra_legacy_realized
+                extra_pending = ex_data['summary']['totalPending']
+                extra_categories_breakdown = ex_data['categoryBreakdown']
+
+                if active_head == 'TUITION':
+                    total_fees_agreed = tuition_agreed
+                    total_collections = tuition_realized
+                    total_pending_dues = tuition_pending
+                elif active_head == 'EXTRA':
+                    total_fees_agreed = extra_agreed
+                    total_collections = extra_realized
+                    total_pending_dues = extra_pending
+                else:
+                    total_fees_agreed = tuition_agreed + extra_agreed
+                    total_collections = tuition_realized + extra_realized
+                    total_pending_dues = tuition_pending + extra_pending
+
                 collection_efficiency = round((float(total_collections) / float(total_fees_agreed) * 100), 1) if total_fees_agreed and float(total_fees_agreed) > 0 else 0.0
-    
+
                 exp_qs = Expense.objects.all().select_related('category', 'branch')
                 sess_end_dt = _session_end_dt(target_session) if target_session else None
                 if target_session and target_session.start_date and sess_end_dt:
@@ -7243,10 +8922,10 @@ def financial_reports_view(request):
                     exp_qs = exp_qs.filter(branch_id=selected_branch_id)
                 session_expenses = list(exp_qs)
                 total_expenses = sum((e.amount for e in session_expenses), MONEY_ZERO)
-    
+
                 net_surplus = total_collections - total_expenses
                 is_surplus = net_surplus >= 0
-    
+
                 # Campus & Branch Performance Breakdown
                 audit_branches = [b for b in branches if b.id == selected_branch_id] if selected_branch_id != 'ALL' else branches
                 for b in audit_branches:
@@ -7261,20 +8940,36 @@ def financial_reports_view(request):
                     b_prev_out = sum((d.outstanding_amount for d in b_prev_dues), MONEY_ZERO)
                     b_prev_col = sum((d.collected_amount for d in b_prev_dues), MONEY_ZERO)
                     b_prev_pend = max(MONEY_ZERO, b_prev_out - b_prev_col)
-                    b_fees = (b_plan_fees + b_prev_out) if target_session else b_plan_fees
+                    b_tuition_fees = (b_plan_fees + b_prev_out) if target_session else b_plan_fees
 
                     b_pays = [p for p in payments if p.branch_id == b.id]
-                    b_col = sum((p.total_amount for p in b_pays), MONEY_ZERO)
-                    b_exp = sum((e.amount for e in session_expenses if e.branch_id == b.id), MONEY_ZERO)
+                    b_tuition_col = sum((p.tuition_amount for p in b_pays), MONEY_ZERO)
+                    b_extra_receipted_col = sum(((p.extra_charge_amount or MONEY_ZERO) for p in b_pays), MONEY_ZERO)
                     b_plan_dues = sum(
                         (max(MONEY_ZERO, (a.fee_plan.net_payable if (hasattr(a, 'fee_plan') and a.fee_plan and a.fee_plan.net_payable is not None) else (a.fee_plan.total_fees if hasattr(a, 'fee_plan') and a.fee_plan else MONEY_ZERO)) - paid_per_adm.get(a.id, MONEY_ZERO))
                          for a in b_adms),
                         MONEY_ZERO
                     )
-                    b_dues = (b_plan_dues + b_prev_pend) if target_session else b_plan_dues
+                    b_tuition_dues = (b_plan_dues + b_prev_pend) if target_session else b_plan_dues
+
+                    b_ex = ex_data['branchMap'].get(b.id, {})
+                    b_extra_fees = b_ex.get('billed', MONEY_ZERO)
+                    b_extra_col = b_extra_receipted_col + b_ex.get('legacy_paid', MONEY_ZERO)
+                    b_extra_dues = b_ex.get('pending', MONEY_ZERO)
+
+                    if active_head == 'TUITION':
+                        b_fees, b_col, b_dues = b_tuition_fees, b_tuition_col, b_tuition_dues
+                    elif active_head == 'EXTRA':
+                        b_fees, b_col, b_dues = b_extra_fees, b_extra_col, b_extra_dues
+                    else:
+                        b_fees = b_tuition_fees + b_extra_fees
+                        b_col = b_tuition_col + b_extra_col
+                        b_dues = b_tuition_dues + b_extra_dues
+
+                    b_exp = sum((e.amount for e in session_expenses if e.branch_id == b.id), MONEY_ZERO)
                     b_net = b_col - b_exp
                     b_rate = round((float(b_col) / float(b_fees) * 100), 1) if b_fees and float(b_fees) > 0 else 0.0
-    
+
                     branch_breakdown.append({
                         'branchId': b.id,
                         'branchName': b.name,
@@ -7283,37 +8978,63 @@ def financial_reports_view(request):
                         'totalFees': b_fees,
                         'collections': b_col,
                         'pendingDues': b_dues,
+                        'tuitionFees': b_tuition_fees,
+                        'extraFees': b_extra_fees,
+                        'tuitionCollections': b_tuition_col,
+                        'extraCollections': b_extra_col,
+                        'tuitionPending': b_tuition_dues,
+                        'extraPending': b_extra_dues,
                         'expenses': b_exp,
                         'netSurplus': b_net,
                         'collectionRate': b_rate,
                     })
-    
+
                 # Standard / Course-wise Performance
                 std_map = {}
                 for a in active_admissions:
                     std = a.standard or 'General'
                     if std not in std_map:
-                        std_map[std] = {'studentCount': 0, 'totalFees': MONEY_ZERO, 'collected': MONEY_ZERO}
+                        std_map[std] = {'studentCount': 0, 'tuitionFees': MONEY_ZERO, 'tuitionCollected': MONEY_ZERO, 'extraReceiptedCol': MONEY_ZERO}
                     std_map[std]['studentCount'] += 1
                     f_amt = (a.fee_plan.net_payable if hasattr(a, 'fee_plan') and a.fee_plan and a.fee_plan.net_payable is not None
                              else (a.fee_plan.total_fees if hasattr(a, 'fee_plan') and a.fee_plan else MONEY_ZERO))
-                    std_map[std]['totalFees'] += f_amt
-    
+                    std_map[std]['tuitionFees'] += f_amt
+
                 for p in payments:
                     std = (p.admission.standard or 'General') if p.admission else 'General'
                     if std not in std_map:
-                        std_map[std] = {'studentCount': 0, 'totalFees': MONEY_ZERO, 'collected': MONEY_ZERO}
-                    std_map[std]['collected'] += p.total_amount
-    
+                        std_map[std] = {'studentCount': 0, 'tuitionFees': MONEY_ZERO, 'tuitionCollected': MONEY_ZERO, 'extraReceiptedCol': MONEY_ZERO}
+                    std_map[std]['tuitionCollected'] += p.tuition_amount
+                    std_map[std]['extraReceiptedCol'] += (p.extra_charge_amount or MONEY_ZERO)
+
+                if active_head in ('COMBINED', 'EXTRA'):
+                    for std_ex_name in ex_data['standardMap'].keys():
+                        if std_ex_name not in std_map:
+                            std_map[std_ex_name] = {'studentCount': 0, 'tuitionFees': MONEY_ZERO, 'tuitionCollected': MONEY_ZERO, 'extraReceiptedCol': MONEY_ZERO}
+
                 for std, s_info in std_map.items():
-                    s_fees = s_info['totalFees']
-                    s_col = s_info['collected']
                     s_adms = [a for a in active_admissions if (a.standard or 'General') == std]
-                    s_dues = sum(
+                    s_tuition_dues = sum(
                         (max(MONEY_ZERO, (a.fee_plan.net_payable if (hasattr(a, 'fee_plan') and a.fee_plan and a.fee_plan.net_payable is not None) else (a.fee_plan.total_fees if hasattr(a, 'fee_plan') and a.fee_plan else MONEY_ZERO)) - paid_per_adm.get(a.id, MONEY_ZERO))
                          for a in s_adms),
                         MONEY_ZERO
                     )
+                    s_ex = ex_data['standardMap'].get(std, {})
+                    s_extra_fees = s_ex.get('billed', MONEY_ZERO)
+                    s_extra_col = s_info['extraReceiptedCol'] + s_ex.get('legacy_paid', MONEY_ZERO)
+                    s_extra_dues = s_ex.get('pending', MONEY_ZERO)
+
+                    if active_head == 'TUITION':
+                        s_fees, s_col, s_dues = s_info['tuitionFees'], s_info['tuitionCollected'], s_tuition_dues
+                    elif active_head == 'EXTRA':
+                        s_fees, s_col, s_dues = s_extra_fees, s_extra_col, s_extra_dues
+                        if s_fees == MONEY_ZERO and s_col == MONEY_ZERO and s_dues == MONEY_ZERO:
+                            continue
+                    else:
+                        s_fees = s_info['tuitionFees'] + s_extra_fees
+                        s_col = s_info['tuitionCollected'] + s_extra_col
+                        s_dues = s_tuition_dues + s_extra_dues
+
                     s_rate = round((float(s_col) / float(s_fees) * 100), 1) if s_fees and float(s_fees) > 0 else 0.0
                     standard_breakdown.append({
                         'standard': std,
@@ -7321,13 +9042,31 @@ def financial_reports_view(request):
                         'totalFees': s_fees,
                         'collected': s_col,
                         'pendingDues': s_dues,
+                        'tuitionFees': s_info['tuitionFees'],
+                        'extraFees': s_extra_fees,
+                        'tuitionCollected': s_info['tuitionCollected'],
+                        'extraCollected': s_extra_col,
                         'collectionRate': s_rate,
                     })
-                standard_breakdown.sort(key=lambda s: s['studentCount'], reverse=True)
-    
+                standard_breakdown.sort(key=lambda s: (s['studentCount'], float(s['totalFees'])), reverse=True)
+
                 # Monthly Inflow vs Outflow Trend
                 month_names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
                 m_trend_map = {}
+
+                def _ensure_month_slot(y_val, m_val):
+                    mk = f"{y_val}-{m_val:02d}"
+                    if mk not in m_trend_map:
+                        m_trend_map[mk] = {
+                            'monthKey': mk,
+                            'monthLabel': f"{month_names[m_val-1]} {y_val}",
+                            'tuitionCollections': MONEY_ZERO,
+                            'extraCollections': MONEY_ZERO,
+                            'collections': MONEY_ZERO,
+                            'expenses': MONEY_ZERO,
+                        }
+                    return mk
+
                 if target_session and target_session.start_date and target_session.end_date:
                     start_local = timezone.localtime(target_session.start_date) if timezone.is_aware(target_session.start_date) else target_session.start_date
                     end_local = timezone.localtime(target_session.end_date) if timezone.is_aware(target_session.end_date) else target_session.end_date
@@ -7336,21 +9075,12 @@ def financial_reports_view(request):
                     iters = 0
                     while cur_dt <= end_dt and iters < 36:
                         iters += 1
-                        y = cur_dt.year
-                        m = cur_dt.month
-                        k = f"{y}-{m:02d}"
-                        m_trend_map[k] = {
-                            'monthKey': k,
-                            'monthLabel': f"{month_names[m-1]} {y}",
-                            'collections': MONEY_ZERO,
-                            'expenses': MONEY_ZERO,
-                        }
-                        if m == 12:
-                            cur_dt = cur_dt.replace(year=y+1, month=1, day=1)
+                        _ensure_month_slot(cur_dt.year, cur_dt.month)
+                        if cur_dt.month == 12:
+                            cur_dt = cur_dt.replace(year=cur_dt.year + 1, month=1, day=1)
                         else:
-                            cur_dt = cur_dt.replace(month=m+1, day=1)
+                            cur_dt = cur_dt.replace(month=cur_dt.month + 1, day=1)
                 else:
-                    # Consolidated mode or session without dates: pre-populate full 12 months for each transaction year
                     trans_years = set()
                     for p in payments:
                         p_dt = timezone.localtime(p.payment_date) if timezone.is_aware(p.payment_date) else p.payment_date
@@ -7362,47 +9092,41 @@ def financial_reports_view(request):
                         trans_years.add(timezone.localtime().year)
                     for y in sorted(trans_years):
                         for m in range(1, 13):
-                            k = f"{y}-{m:02d}"
-                            m_trend_map[k] = {
-                                'monthKey': k,
-                                'monthLabel': f"{month_names[m-1]} {y}",
-                                'collections': MONEY_ZERO,
-                                'expenses': MONEY_ZERO,
-                            }
-    
-                # Never drop payments: add and accumulate every actual payment month
+                            _ensure_month_slot(y, m)
+
                 for p in payments:
                     p_dt = timezone.localtime(p.payment_date) if timezone.is_aware(p.payment_date) else p.payment_date
-                    k = f"{p_dt.year}-{p_dt.month:02d}"
-                    if k not in m_trend_map:
-                        m_trend_map[k] = {
-                            'monthKey': k,
-                            'monthLabel': f"{month_names[p_dt.month-1]} {p_dt.year}",
-                            'collections': MONEY_ZERO,
-                            'expenses': MONEY_ZERO,
-                        }
-                    m_trend_map[k]['collections'] += p.total_amount
-    
-                # Never drop expenses: add and accumulate every session expense month
+                    k = _ensure_month_slot(p_dt.year, p_dt.month)
+                    m_trend_map[k]['tuitionCollections'] += p.tuition_amount
+                    m_trend_map[k]['extraCollections'] += (p.extra_charge_amount or MONEY_ZERO)
+
+                for mk, leg_amt in ex_data['monthlyLegacyMap'].items():
+                    if leg_amt > MONEY_ZERO and mk in m_trend_map:
+                        m_trend_map[mk]['extraCollections'] += leg_amt
+                    elif leg_amt > MONEY_ZERO:
+                        y_str, m_str = mk.split('-')
+                        _ensure_month_slot(int(y_str), int(m_str))
+                        m_trend_map[mk]['extraCollections'] += leg_amt
+
                 for e in session_expenses:
                     e_dt = timezone.localtime(e.expense_date) if timezone.is_aware(e.expense_date) else e.expense_date
-                    k = f"{e_dt.year}-{e_dt.month:02d}"
-                    if k not in m_trend_map:
-                        m_trend_map[k] = {
-                            'monthKey': k,
-                            'monthLabel': f"{month_names[e_dt.month-1]} {e_dt.year}",
-                            'collections': MONEY_ZERO,
-                            'expenses': MONEY_ZERO,
-                        }
+                    k = _ensure_month_slot(e_dt.year, e_dt.month)
                     m_trend_map[k]['expenses'] += e.amount
-    
-                # Sort chronologically by monthKey
+
                 monthly_trend = sorted(m_trend_map.values(), key=lambda x: x['monthKey'])
                 trend_tot_col = MONEY_ZERO
+                trend_tot_tui = MONEY_ZERO
+                trend_tot_ext = MONEY_ZERO
                 trend_tot_exp = MONEY_ZERO
                 active_months_count = 0
-    
+
                 for item in monthly_trend:
+                    if active_head == 'TUITION':
+                        item['collections'] = item['tuitionCollections']
+                    elif active_head == 'EXTRA':
+                        item['collections'] = item['extraCollections']
+                    else:
+                        item['collections'] = item['tuitionCollections'] + item['extraCollections']
                     item['net'] = item['collections'] - item['expenses']
                     item['net_abs'] = abs(item['net'])
                     has_act = (item['collections'] > 0 or item['expenses'] > 0)
@@ -7410,18 +9134,22 @@ def financial_reports_view(request):
                     if has_act:
                         active_months_count += 1
                     trend_tot_col += item['collections']
+                    trend_tot_tui += item['tuitionCollections']
+                    trend_tot_ext += item['extraCollections']
                     trend_tot_exp += item['expenses']
-    
+
                 trend_tot_net = trend_tot_col - trend_tot_exp
                 trend_totals = {
                     'collections': trend_tot_col,
+                    'tuitionCollections': trend_tot_tui,
+                    'extraCollections': trend_tot_ext,
                     'expenses': trend_tot_exp,
                     'net': trend_tot_net,
                     'net_abs': abs(trend_tot_net),
                     'activeMonthsCount': active_months_count,
                     'totalMonthsCount': len(monthly_trend),
                 }
-    
+
             session_audit_data = {
                 'session': {
                     'id': target_session.id if target_session else None,
@@ -7432,11 +9160,18 @@ def financial_reports_view(request):
                     'endDate': target_session.end_date.isoformat() if (target_session and target_session.end_date) else '',
                 },
                 'summary': {
+                    'reportHead': active_head,
                     'activeAdmissions': len(active_admissions),
                     'archivedAdmissions': len(archived_admissions),
                     'totalFeesAgreed': total_fees_agreed,
                     'totalCollections': total_collections,
                     'totalPendingDues': total_pending_dues,
+                    'tuitionAgreed': tuition_agreed,
+                    'tuitionRealized': tuition_realized,
+                    'tuitionPending': tuition_pending,
+                    'extraAgreed': extra_agreed,
+                    'extraRealized': extra_realized,
+                    'extraPending': extra_pending,
                     'collectionEfficiency': collection_efficiency,
                     'totalExpenses': total_expenses,
                     'netSurplus': net_surplus,
@@ -7446,6 +9181,7 @@ def financial_reports_view(request):
                 'standardBreakdown': standard_breakdown,
                 'monthlyTrend': monthly_trend,
                 'monthlyTrendTotals': trend_totals,
+                'extraChargesCategories': extra_categories_breakdown,
             }
             safe_cache_set(audit_cache_key, session_audit_data, TTL_REPORTS)
     else:
@@ -7459,20 +9195,26 @@ def financial_reports_view(request):
                 'endDate': target_session.end_date.isoformat() if (target_session and target_session.end_date) else '',
             },
             'summary': {
+                'reportHead': active_head,
                 'activeAdmissions': 0, 'archivedAdmissions': 0, 'totalFeesAgreed': MONEY_ZERO,
-                'totalCollections': MONEY_ZERO, 'totalPendingDues': MONEY_ZERO, 'collectionEfficiency': 0.0,
+                'totalCollections': MONEY_ZERO, 'totalPendingDues': MONEY_ZERO,
+                'tuitionAgreed': MONEY_ZERO, 'tuitionRealized': MONEY_ZERO, 'tuitionPending': MONEY_ZERO,
+                'extraAgreed': MONEY_ZERO, 'extraRealized': MONEY_ZERO, 'extraPending': MONEY_ZERO,
+                'collectionEfficiency': 0.0,
                 'totalExpenses': MONEY_ZERO, 'netSurplus': MONEY_ZERO, 'isSurplus': True,
             },
             'branchBreakdown': [], 'standardBreakdown': [], 'monthlyTrend': [],
+            'extraChargesCategories': [],
             'monthlyTrendTotals': {
-                'collections': MONEY_ZERO, 'expenses': MONEY_ZERO, 'net': MONEY_ZERO, 'net_abs': MONEY_ZERO,
+                'collections': MONEY_ZERO, 'tuitionCollections': MONEY_ZERO, 'extraCollections': MONEY_ZERO,
+                'expenses': MONEY_ZERO, 'net': MONEY_ZERO, 'net_abs': MONEY_ZERO,
                 'activeMonthsCount': 0, 'totalMonthsCount': 0,
             },
         }
 
     # 2. PAYMENT MODES DATA
     if active_tab == 'PAYMENT_MODES':
-        pay_modes_cache_key = build_cache_key('reports', f"pay_modes_{selected_branch_id}_{selected_session_id}")
+        pay_modes_cache_key = build_cache_key('reports', f"pay_modes_v2_{selected_branch_id}_{selected_session_id}_{active_head}")
         cached_modes = safe_cache_get(pay_modes_cache_key)
         if cached_modes is not None:
             payment_modes_data = cached_modes
@@ -7486,29 +9228,44 @@ def financial_reports_view(request):
                 )
 
             mode_map = {
-                'CASH': {'amount': MONEY_ZERO, 'count': 0},
-                'UPI': {'amount': MONEY_ZERO, 'count': 0},
-                'BANK_TRANSFER': {'amount': MONEY_ZERO, 'count': 0},
-                'CHEQUE': {'amount': MONEY_ZERO, 'count': 0},
-                'OTHER': {'amount': MONEY_ZERO, 'count': 0},
+                'CASH': {'amount': MONEY_ZERO, 'tuitionAmount': MONEY_ZERO, 'extraAmount': MONEY_ZERO, 'count': 0},
+                'UPI': {'amount': MONEY_ZERO, 'tuitionAmount': MONEY_ZERO, 'extraAmount': MONEY_ZERO, 'count': 0},
+                'BANK_TRANSFER': {'amount': MONEY_ZERO, 'tuitionAmount': MONEY_ZERO, 'extraAmount': MONEY_ZERO, 'count': 0},
+                'CHEQUE': {'amount': MONEY_ZERO, 'tuitionAmount': MONEY_ZERO, 'extraAmount': MONEY_ZERO, 'count': 0},
+                'OTHER': {'amount': MONEY_ZERO, 'tuitionAmount': MONEY_ZERO, 'extraAmount': MONEY_ZERO, 'count': 0},
             }
             tot_col_modes = MONEY_ZERO
+            tot_tui_modes = MONEY_ZERO
+            tot_ext_modes = MONEY_ZERO
             tot_txns_modes = 0
 
-            mode_aggs = p_modes_qs.values('payment_mode').annotate(
-                total_amt=Sum('total_amount'),
-                txn_count=Count('id')
-            )
-            for row in mode_aggs:
+            for row in p_modes_qs.values('payment_mode', 'total_amount', 'extra_charge_amount'):
                 m_key = (row['payment_mode'] or 'OTHER').upper()
-                amt = row['total_amt'] or MONEY_ZERO
-                cnt = row['txn_count'] or 0
+                tot_amt = row['total_amount'] or MONEY_ZERO
+                ext_amt = row['extra_charge_amount'] or MONEY_ZERO
+                tui_amt = max(MONEY_ZERO, tot_amt - ext_amt)
+
+                if active_head == 'TUITION':
+                    if tui_amt <= MONEY_ZERO:
+                        continue
+                    eff_amt = tui_amt
+                elif active_head == 'EXTRA':
+                    if ext_amt <= MONEY_ZERO:
+                        continue
+                    eff_amt = ext_amt
+                else:
+                    eff_amt = tot_amt
+
                 if m_key not in mode_map:
-                    mode_map[m_key] = {'amount': MONEY_ZERO, 'count': 0}
-                mode_map[m_key]['amount'] += amt
-                mode_map[m_key]['count'] += cnt
-                tot_col_modes += amt
-                tot_txns_modes += cnt
+                    mode_map[m_key] = {'amount': MONEY_ZERO, 'tuitionAmount': MONEY_ZERO, 'extraAmount': MONEY_ZERO, 'count': 0}
+                mode_map[m_key]['amount'] += eff_amt
+                mode_map[m_key]['tuitionAmount'] += tui_amt
+                mode_map[m_key]['extraAmount'] += ext_amt
+                mode_map[m_key]['count'] += 1
+                tot_col_modes += eff_amt
+                tot_tui_modes += tui_amt
+                tot_ext_modes += ext_amt
+                tot_txns_modes += 1
 
             modes_list = []
             for m_key, m_info in mode_map.items():
@@ -7518,20 +9275,28 @@ def financial_reports_view(request):
                     'mode': m_key,
                     'label': m_key.replace('_', ' '),
                     'amount': m_info['amount'],
+                    'tuitionAmount': m_info['tuitionAmount'],
+                    'extraAmount': m_info['extraAmount'],
                     'count': m_info['count'],
                     'average': avg,
                     'percentage': pct,
                 })
             modes_list.sort(key=lambda x: x['amount'], reverse=True)
             payment_modes_data = {
+                'reportHead': active_head,
                 'totalCollected': tot_col_modes,
+                'tuitionCollected': tot_tui_modes,
+                'extraCollected': tot_ext_modes,
                 'totalTransactions': tot_txns_modes,
                 'modes': modes_list,
             }
             safe_cache_set(pay_modes_cache_key, payment_modes_data, TTL_REPORTS)
     else:
         payment_modes_data = {
+            'reportHead': active_head,
             'totalCollected': MONEY_ZERO,
+            'tuitionCollected': MONEY_ZERO,
+            'extraCollected': MONEY_ZERO,
             'totalTransactions': 0,
             'modes': [],
         }
@@ -7597,6 +9362,28 @@ def financial_reports_view(request):
             'categories': [],
         }
 
+    # 4. EXTRA CHARGES & ADD-ONS DEDICATED REPORT DATA
+    if active_tab == 'EXTRA_CHARGES':
+        extra_charges_report = _get_scoped_extra_charges_data(
+            branch_id=selected_branch_id,
+            session_id=selected_session_id,
+            target_session=target_session,
+            status_filter=ec_status_filter,
+            category_id=ec_category_filter,
+            allowed_branch_ids={b.id for b in branches} if selected_branch_id == 'ALL' else None,
+        )
+    else:
+        extra_charges_report = {
+            'summary': {
+                'totalBilled': MONEY_ZERO, 'totalPaid': MONEY_ZERO, 'totalPending': MONEY_ZERO,
+                'receiptedPaid': MONEY_ZERO, 'legacyPaid': MONEY_ZERO, 'recoveryRate': 0.0,
+                'totalItems': 0, 'totalStudents': 0, 'pendingStudents': 0, 'categoryCount': 0,
+                'filteredCount': 0, 'filteredBilled': MONEY_ZERO, 'filteredPaid': MONEY_ZERO, 'filteredPending': MONEY_ZERO,
+            },
+            'categoryBreakdown': [],
+            'items': [],
+        }
+
     # EXPORT HANDLING
     export_type = request.GET.get('export')
     branch_name_label = 'All Branches'
@@ -7617,17 +9404,19 @@ def financial_reports_view(request):
             content = export_session_audit_excel(session_audit_data, {
                 'branch_name': branch_name_label,
                 'session_name': session_name_label,
+                'report_head': active_head,
             })
             resp = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-            resp['Content-Disposition'] = f'attachment; filename="Session_Audit_{session_name_label}.xlsx"'
+            resp['Content-Disposition'] = f'attachment; filename="Session_Audit_{session_name_label}_{active_head}.xlsx"'
             return resp
         elif active_tab == 'PAYMENT_MODES':
             content = export_payment_modes_excel(payment_modes_data, {
                 'branch_name': branch_name_label,
                 'session_name': session_name_label,
+                'report_head': active_head,
             })
             resp = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-            resp['Content-Disposition'] = 'attachment; filename="Payment_Modes_Summary.xlsx"'
+            resp['Content-Disposition'] = f'attachment; filename="Payment_Modes_Summary_{active_head}.xlsx"'
             return resp
         elif active_tab == 'EXPENSE_CATEGORIES':
             content = export_expense_categories_excel(expense_categories_data, {
@@ -7636,23 +9425,33 @@ def financial_reports_view(request):
             resp = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
             resp['Content-Disposition'] = 'attachment; filename="Expense_Categories_Summary.xlsx"'
             return resp
+        elif active_tab == 'EXTRA_CHARGES':
+            content = export_extra_charges_report_excel(extra_charges_report, {
+                'branch_name': branch_name_label,
+                'session_name': session_name_label,
+            })
+            resp = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            resp['Content-Disposition'] = f'attachment; filename="Extra_Charges_Report_{session_name_label}.xlsx"'
+            return resp
 
     if export_type == 'pdf':
         if active_tab == 'SESSION_AUDIT':
             content = export_session_audit_pdf(session_audit_data, {
                 'branch_name': branch_name_label,
                 'session_name': session_name_label,
+                'report_head': active_head,
             })
             resp = HttpResponse(content, content_type='application/pdf')
-            resp['Content-Disposition'] = f'attachment; filename="Session_Audit_{session_name_label.replace(" ", "_")}.pdf"'
+            resp['Content-Disposition'] = f'attachment; filename="Session_Audit_{session_name_label.replace(" ", "_")}_{active_head}.pdf"'
             return resp
         elif active_tab == 'PAYMENT_MODES':
             content = export_payment_modes_pdf(payment_modes_data, {
                 'branch_name': branch_name_label,
                 'session_name': session_name_label,
+                'report_head': active_head,
             })
             resp = HttpResponse(content, content_type='application/pdf')
-            resp['Content-Disposition'] = 'attachment; filename="Payment_Modes_Summary.pdf"'
+            resp['Content-Disposition'] = f'attachment; filename="Payment_Modes_Summary_{active_head}.pdf"'
             return resp
         elif active_tab == 'EXPENSE_CATEGORIES':
             content = export_expense_categories_pdf(expense_categories_data, {
@@ -7661,6 +9460,14 @@ def financial_reports_view(request):
             resp = HttpResponse(content, content_type='application/pdf')
             resp['Content-Disposition'] = 'attachment; filename="Expense_Categories_Summary.pdf"'
             return resp
+        elif active_tab == 'EXTRA_CHARGES':
+            content = export_extra_charges_report_pdf(extra_charges_report, {
+                'branch_name': branch_name_label,
+                'session_name': session_name_label,
+            })
+            resp = HttpResponse(content, content_type='application/pdf')
+            resp['Content-Disposition'] = f'attachment; filename="Extra_Charges_Report_{session_name_label.replace(" ", "_")}.pdf"'
+            return resp
 
     # JSON API Handshake
     if request.GET.get('format') == 'json':
@@ -7668,11 +9475,24 @@ def financial_reports_view(request):
             return JsonResponse({'success': True, **payment_modes_data})
         elif active_tab == 'EXPENSE_CATEGORIES':
             return JsonResponse({'success': True, **expense_categories_data})
+        elif active_tab == 'EXTRA_CHARGES':
+            return JsonResponse({
+                'success': True,
+                'summary': extra_charges_report['summary'],
+                'categoryBreakdown': extra_charges_report['categoryBreakdown'],
+                'itemsCount': len(extra_charges_report['items']),
+            })
         else:
             return JsonResponse({'success': True, **session_audit_data})
 
+    extra_charge_categories_list = list(ExtraChargeCategory.objects.filter(is_active=True).order_by('sort_order', 'name'))
+
     context = {
         'active_tab': active_tab,
+        'active_head': active_head,
+        'ec_status_filter': ec_status_filter,
+        'ec_category_filter': ec_category_filter,
+        'extra_charge_categories': extra_charge_categories_list,
         'branches': branches,
         'sessions': sessions,
         'selected_branch_id': selected_branch_id,
@@ -7681,6 +9501,7 @@ def financial_reports_view(request):
         'session_audit': session_audit_data,
         'payment_modes': payment_modes_data,
         'expense_categories': expense_categories_data,
+        'extra_charges_report': extra_charges_report,
         'printed_date': timezone.localtime().strftime('%d %B %Y'),
     }
 
@@ -7788,18 +9609,24 @@ def daily_reports_view(request):
         end_dt = timezone.make_aware(datetime.combine(e_obj, datetime.max.time()))
         period_label = f"Custom Range: {s_obj.strftime('%d %b %Y')} to {e_obj.strftime('%d %b %Y')}"
 
+    active_head = normalize_report_head(request.GET.get('head', 'COMBINED'))
+
     # Query Payments & Expenses
     pay_qs = Payment.objects.filter(
         payment_date__gte=start_dt,
         payment_date__lte=end_dt
-    ).select_related('student', 'branch', 'session', 'admission', 'received_by').order_by('-payment_date')
+    ).select_related('student', 'branch', 'session', 'admission', 'received_by').prefetch_related(
+        'extra_charge_allocations__extra_charge__category'
+    ).order_by('-payment_date')
 
     # Query Fee Refunds/Reversals executed during this reporting period
     refund_qs = Payment.objects.filter(
         is_reversed=True,
         reversed_at__gte=start_dt,
         reversed_at__lte=end_dt
-    ).select_related('student', 'branch', 'session', 'admission', 'reversed_by').order_by('-reversed_at')
+    ).select_related('student', 'branch', 'session', 'admission', 'reversed_by').prefetch_related(
+        'extra_charge_allocations__extra_charge__category'
+    ).order_by('-reversed_at')
 
     if selected_branch_id != 'ALL':
         pay_qs = pay_qs.filter(branch_id=selected_branch_id)
@@ -7816,13 +9643,41 @@ def daily_reports_view(request):
     if selected_branch_id != 'ALL':
         exp_qs = exp_qs.filter(branch_id=selected_branch_id)
 
-    payments = list(pay_qs)
-    refunds = list(refund_qs)
+    raw_payments = list(pay_qs)
+    payments = []
+    for p in raw_payments:
+        split = _split_payment_by_head(p, active_head)
+        if not split['matches_head']:
+            continue
+        p.report_head_type = split['head_type']
+        p.report_head_label = split['head_label']
+        p.report_effective_amount = split['effective_amount']
+        p.report_tuition_amount = split['tuition_amount']
+        p.report_extra_amount = split['extra_amount']
+        p.report_extra_items = split['extra_items_summary']
+        payments.append(p)
+
+    raw_refunds = list(refund_qs)
+    refunds = []
+    for r in raw_refunds:
+        r_split = _split_payment_by_head(r, active_head)
+        if not r_split['matches_head']:
+            continue
+        r.report_head_type = r_split['head_type']
+        r.report_head_label = r_split['head_label']
+        r.report_effective_amount = r_split['effective_amount']
+        r.report_tuition_amount = r_split['tuition_amount']
+        r.report_extra_amount = r_split['extra_amount']
+        r.report_extra_items = r_split['extra_items_summary']
+        refunds.append(r)
+
     expenses = list(exp_qs)
 
-    total_collections = sum((p.total_amount for p in payments), MONEY_ZERO)
+    total_collections = sum((p.report_effective_amount for p in payments), MONEY_ZERO)
+    tuition_collections = sum((p.report_tuition_amount for p in payments), MONEY_ZERO) if active_head != 'EXTRA' else MONEY_ZERO
+    extra_collections = sum((p.report_extra_amount for p in payments), MONEY_ZERO) if active_head != 'TUITION' else MONEY_ZERO
     collections_count = len(payments)
-    total_refunds = sum((r.total_amount for r in refunds), MONEY_ZERO)
+    total_refunds = sum((r.report_effective_amount for r in refunds), MONEY_ZERO)
     refunds_count = len(refunds)
     total_expenses = sum((e.amount for e in expenses), MONEY_ZERO)
     expenses_count = len(expenses)
@@ -7835,7 +9690,7 @@ def daily_reports_view(request):
         m = str(p.payment_mode or 'OTHER').strip().upper()
         if m not in collections_by_mode:
             collections_by_mode[m] = {'amount': MONEY_ZERO, 'count': 0}
-        collections_by_mode[m]['amount'] += p.total_amount
+        collections_by_mode[m]['amount'] += p.report_effective_amount
         collections_by_mode[m]['count'] += 1
 
     expenses_by_mode = {}
@@ -7864,7 +9719,7 @@ def daily_reports_view(request):
         filtered_collections = [
             p for p in filtered_collections
             if all(
-                t in f"{p.student.full_name if p.student else ''} {p.receipt_number} {p.admission.roll_number if p.admission else ''} {p.admission.standard if p.admission else ''} {p.payment_mode} {p.reference_number or ''}".lower()
+                t in f"{p.student.full_name if p.student else ''} {p.receipt_number} {p.admission.roll_number if p.admission else ''} {p.admission.standard if p.admission else ''} {p.payment_mode} {p.reference_number or ''} {p.report_head_label} {p.report_extra_items}".lower()
                 for t in tokens
             )
         ]
@@ -7880,7 +9735,9 @@ def daily_reports_view(request):
             )
         ]
 
-    filtered_collections_sum = sum((p.total_amount for p in filtered_collections), MONEY_ZERO) if q_col else total_collections
+    filtered_collections_sum = sum((p.report_effective_amount for p in filtered_collections), MONEY_ZERO) if q_col else total_collections
+    filtered_tuition_sum = sum((p.report_tuition_amount for p in filtered_collections), MONEY_ZERO) if (q_col and active_head != 'EXTRA') else tuition_collections
+    filtered_extra_sum = sum((p.report_extra_amount for p in filtered_collections), MONEY_ZERO) if (q_col and active_head != 'TUITION') else extra_collections
     filtered_collections_count = len(filtered_collections) if q_col else collections_count
     filtered_expenses_sum = sum((e.amount for e in filtered_expenses), MONEY_ZERO) if q_exp else total_expenses
     filtered_expenses_count = len(filtered_expenses) if q_exp else expenses_count
@@ -7893,7 +9750,10 @@ def daily_reports_view(request):
             'endDate': end_dt.isoformat(),
         },
         'summary': {
+            'reportHead': active_head,
             'totalCollections': filtered_collections_sum,
+            'tuitionCollections': filtered_tuition_sum,
+            'extraCollections': filtered_extra_sum,
             'collectionsCount': filtered_collections_count,
             'totalExpenses': filtered_expenses_sum,
             'expensesCount': filtered_expenses_count,
@@ -7912,7 +9772,13 @@ def daily_reports_view(request):
                 'id': p.id,
                 'receiptNumber': p.receipt_number,
                 'paymentDate': p.payment_date.isoformat(),
-                'totalAmount': p.total_amount,
+                'totalAmount': p.report_effective_amount,
+                'fullReceiptAmount': p.total_amount,
+                'tuitionAmount': p.report_tuition_amount,
+                'extraAmount': p.report_extra_amount,
+                'headType': p.report_head_type,
+                'headLabel': p.report_head_label,
+                'extraItems': p.report_extra_items,
                 'paymentMode': p.payment_mode,
                 'referenceNumber': p.reference_number or '—',
                 'receivedBy': p.received_by_display,
@@ -7934,7 +9800,9 @@ def daily_reports_view(request):
                 'id': r.id,
                 'receiptNumber': r.receipt_number,
                 'reversedAt': r.reversed_at.isoformat() if r.reversed_at else '',
-                'totalAmount': r.total_amount,
+                'totalAmount': r.report_effective_amount,
+                'headType': r.report_head_type,
+                'headLabel': r.report_head_label,
                 'paymentMode': r.payment_mode,
                 'reversalReason': r.reversal_reason or '—',
                 'reversedBy': r.reversed_by.name if r.reversed_by else (r.received_by.name if r.received_by else 'Admin'),
@@ -7991,10 +9859,11 @@ def daily_reports_view(request):
             'period_label': period_label,
             'branch_name': branch_name_label,
             'session_name': session_name_label,
+            'report_head': active_head,
         })
         resp = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         clean_name = period_label.replace(':', '').replace(' ', '_').replace('/', '-')
-        resp['Content-Disposition'] = f'attachment; filename="Day_Book_{clean_name}.xlsx"'
+        resp['Content-Disposition'] = f'attachment; filename="Day_Book_{clean_name}_{active_head}.xlsx"'
         return resp
 
     if export_type == 'pdf':
@@ -8004,10 +9873,11 @@ def daily_reports_view(request):
             'session_name': session_name_label,
             'branch_logo': branch_logo,
             'date_str': period_label,
+            'report_head': active_head,
         })
         resp = HttpResponse(content, content_type='application/pdf')
         clean_name = period_label.replace(':', '').replace(' ', '_').replace('/', '-')
-        resp['Content-Disposition'] = f'attachment; filename="Day_Book_{clean_name}.pdf"'
+        resp['Content-Disposition'] = f'attachment; filename="Day_Book_{clean_name}_{active_head}.pdf"'
         return resp
 
     # JSON Handshake
@@ -8021,6 +9891,7 @@ def daily_reports_view(request):
 
     context = {
         'active_mode': active_mode,
+        'active_head': active_head,
         'daily_date': daily_date,
         'selected_month': selected_month,
         'selected_year': selected_year,
@@ -8175,11 +10046,12 @@ def user_report_view(request):
 
     start_dt = timezone.make_aware(datetime.combine(start_date, datetime.min.time()))
     end_dt = timezone.make_aware(datetime.combine(end_date, datetime.max.time()))
+    active_head = normalize_report_head(request.GET.get('head', 'COMBINED'))
 
     # 1. Query Payments
     p_qs = Payment.objects.filter(payment_date__gte=start_dt, payment_date__lte=end_dt).select_related(
         'student', 'admission', 'branch', 'session', 'received_by', 'created_by'
-    )
+    ).prefetch_related('extra_charge_allocations__extra_charge__category')
     if selected_user_id != 'ALL':
         p_qs = p_qs.filter(Q(received_by_id=selected_user_id) | Q(created_by_id=selected_user_id))
     if selected_branch_id != 'ALL':
@@ -8233,10 +10105,38 @@ def user_report_view(request):
         d_qs = d_qs.filter(fee_plan__session_id=selected_session_id)
     d_qs = d_qs.order_by('-approved_date')
 
-    # Aggregations
-    active_payments = [p for p in p_qs if not p.is_reversed]
-    voided_payments = [p for p in p_qs if p.is_reversed]
-    tot_collected = sum((p.total_amount for p in active_payments), MONEY_ZERO)
+    # 5. Query Extra Charges & Add-ons Recorded
+    ec_qs = StudentExtraCharge.objects.filter(charge_date__gte=start_dt, charge_date__lte=end_dt).select_related(
+        'student', 'admission', 'branch', 'session', 'category', 'created_by'
+    ).prefetch_related('payment_allocations__payment')
+    if selected_user_id != 'ALL':
+        ec_qs = ec_qs.filter(created_by_id=selected_user_id)
+    if selected_branch_id != 'ALL':
+        ec_qs = ec_qs.filter(branch_id=selected_branch_id)
+    if selected_session_id != 'ALL':
+        ec_qs = ec_qs.filter(Q(session_id=selected_session_id) | Q(admission__session_id=selected_session_id))
+    ec_qs = ec_qs.order_by('-charge_date', '-created_at')
+
+    # Aggregations (Head-scoped via _split_payment_by_head)
+    filtered_p_pairs = []
+    for p in p_qs:
+        sp = _split_payment_by_head(p, active_head)
+        if sp['matches_head']:
+            filtered_p_pairs.append((p, sp))
+
+    active_payments = [p for p, _ in filtered_p_pairs if not p.is_reversed]
+    voided_payments = [p for p, _ in filtered_p_pairs if p.is_reversed]
+    active_pairs = [(p, sp) for p, sp in filtered_p_pairs if not p.is_reversed]
+
+    tot_collected = sum((sp['effective_amount'] for _, sp in active_pairs), MONEY_ZERO)
+    tot_tuition_collected = sum(
+        (sp['tuition_amount'] for _, sp in active_pairs if active_head != 'EXTRA'),
+        MONEY_ZERO
+    )
+    tot_extra_collected = sum(
+        (sp['extra_amount'] for _, sp in active_pairs if active_head != 'TUITION'),
+        MONEY_ZERO
+    )
     tot_expenses = sum((e.amount for e in e_qs), MONEY_ZERO)
     net_cash = tot_collected - tot_expenses
 
@@ -8245,12 +10145,13 @@ def user_report_view(request):
 
     # Mode breakdown
     mode_counts = {}
-    for p in active_payments:
+    for _, sp in active_pairs:
+        p = _
         m = p.payment_mode or 'OTHER'
         if m not in mode_counts:
             mode_counts[m] = {'mode': m, 'count': 0, 'total': MONEY_ZERO}
         mode_counts[m]['count'] += 1
-        mode_counts[m]['total'] += p.total_amount
+        mode_counts[m]['total'] += sp['effective_amount']
     collections_by_mode = sorted(mode_counts.values(), key=lambda x: x['total'], reverse=True)
 
     # Category breakdown
@@ -8265,7 +10166,7 @@ def user_report_view(request):
 
     # Serialized Collections
     collections_list = []
-    for idx, p in enumerate(p_qs, 1):
+    for idx, (p, sp) in enumerate(filtered_p_pairs, 1):
         collections_list.append({
             'index': idx,
             'id': p.id,
@@ -8278,10 +10179,55 @@ def user_report_view(request):
             'branch_name': p.branch.name if p.branch else 'Main Campus',
             'session_name': p.session.display_name if p.session else '',
             'payment_mode': p.payment_mode,
-            'amount': float(p.total_amount),
+            'amount': float(sp['effective_amount']),
+            'total_receipt_amount': float(sp['total_amount']),
+            'tuition_amount': float(sp['tuition_amount']),
+            'extra_charge_amount': float(sp['extra_amount']),
+            'head_type': sp['head_type'],
+            'head_label': sp['head_label'],
+            'extra_items': sp['extra_items_summary'],
             'status': 'VOIDED' if p.is_reversed else 'ACTIVE',
             'received_by': p.received_by_display,
             'created_by': p.created_by.name if p.created_by else p.received_by_display,
+        })
+
+    # Serialized Extra Charges Recorded
+    extra_charges_list = []
+    tot_extra_billed = MONEY_ZERO
+    tot_extra_paid_ec = MONEY_ZERO
+    tot_extra_pending_ec = MONEY_ZERO
+    for idx, ch in enumerate(ec_qs, 1):
+        amt = ch.amount or MONEY_ZERO
+        paid = ch.paid_amount or MONEY_ZERO
+        pend = max(MONEY_ZERO, amt - paid)
+        tot_extra_billed += amt
+        tot_extra_paid_ec += paid
+        tot_extra_pending_ec += pend
+        rec_nums = []
+        for alloc in ch.payment_allocations.all():
+            if alloc.payment and not alloc.payment.is_reversed:
+                rec_nums.append(alloc.payment.receipt_number)
+        st_adm = ch.admission
+        sess_obj = ch.session or (st_adm.session if st_adm else None)
+        extra_charges_list.append({
+            'index': idx,
+            'id': ch.id,
+            'student_id': ch.student_id,
+            'charge_date': timezone.localtime(ch.charge_date).strftime('%d-%b-%Y') if ch.charge_date else '',
+            'student_code': ch.student.student_code if ch.student else '—',
+            'student_name': ch.student.full_name if ch.student else '—',
+            'roll_number': st_adm.roll_number if st_adm and st_adm.roll_number else '—',
+            'standard': st_adm.standard if st_adm and st_adm.standard else 'General',
+            'branch_name': ch.branch.name if ch.branch else 'Main Campus',
+            'session_name': (sess_obj.display_name or sess_obj.name) if sess_obj else 'Unassigned',
+            'category_name': ch.category.name if ch.category else 'Other',
+            'title': ch.title or (ch.category.name if ch.category else 'Extra Charge'),
+            'amount': float(amt),
+            'paid_amount': float(paid),
+            'balance_remaining': float(pend),
+            'status': ch.status,
+            'receipt_numbers': ', '.join(rec_nums) if rec_nums else ('Direct' if paid > MONEY_ZERO else '—'),
+            'created_by': ch.created_by.name if ch.created_by else 'Staff',
         })
 
     # Serialized Expenses
@@ -8383,8 +10329,12 @@ def user_report_view(request):
         },
         'branch_label': branch_label,
         'session_label': session_label,
+        'report_head': active_head,
         'summary': {
+            'report_head': active_head,
             'total_collected': tot_collected,
+            'total_tuition_collected': tot_tuition_collected,
+            'total_extra_collected': tot_extra_collected,
             'payments_count': len(active_payments),
             'voided_payments_count': len(voided_payments),
             'total_expenses': tot_expenses,
@@ -8394,6 +10344,10 @@ def user_report_view(request):
             'total_agreed_fees': tot_agreed_fees,
             'discounts_count': len(d_qs),
             'total_discounts': tot_discounts,
+            'extra_charges_count': len(extra_charges_list),
+            'total_extra_billed': tot_extra_billed,
+            'total_extra_paid': tot_extra_paid_ec,
+            'total_extra_pending': tot_extra_pending_ec,
             'collections_by_mode': collections_by_mode,
             'expenses_by_category': expenses_by_category,
         },
@@ -8401,6 +10355,7 @@ def user_report_view(request):
         'expenses': expenses_list,
         'admissions': admissions_list,
         'discounts': discounts_list,
+        'extra_charges': extra_charges_list,
     }
 
     # Export handling
@@ -8414,7 +10369,7 @@ def user_report_view(request):
         safe_date = today.strftime('%Y-%m-%d')
 
         if export_type == 'excel':
-            xlsx_content = export_user_report_excel(report_payload, {'branch_label': branch_label, 'session_label': session_label})
+            xlsx_content = export_user_report_excel(report_payload, {'branch_label': branch_label, 'session_label': session_label, 'report_head': active_head})
             response = HttpResponse(
                 xlsx_content,
                 content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -8423,7 +10378,7 @@ def user_report_view(request):
             return response
 
         if export_type == 'pdf':
-            pdf_content = export_user_report_pdf(report_payload, {'branch_label': branch_label, 'session_label': session_label})
+            pdf_content = export_user_report_pdf(report_payload, {'branch_label': branch_label, 'session_label': session_label, 'report_head': active_head})
             response = HttpResponse(pdf_content, content_type='application/pdf')
             response['Content-Disposition'] = f'inline; filename="User_Activity_{safe_user}_{safe_date}.pdf"'
             return response
@@ -8436,6 +10391,7 @@ def user_report_view(request):
         'selected_user_id': selected_user_id,
         'selected_branch_id': selected_branch_id,
         'selected_session_id': selected_session_id,
+        'active_head': active_head,
         'preset': preset,
         'start_date_str': start_date.strftime('%Y-%m-%d'),
         'end_date_str': end_date.strftime('%Y-%m-%d'),
@@ -11899,6 +13855,660 @@ def custom_500_handler(request):
                 f"<h1>500 Server Error: {html.escape(error_type)}</h1>"
                 f"<p>{html.escape(error_message)}</p>{details_block}"
             )
+
+
+# -------------------------------------------------------------------
+# Student Extra Charges & Charge Categories (Zero-Refresh AJAX APIs)
+# -------------------------------------------------------------------
+
+def _get_extra_charge_categories_with_stats():
+    """Return active ExtraChargeCategory rows annotated with usage count and total amount."""
+    cats = ExtraChargeCategory.objects.filter(is_active=True).annotate(
+        charge_count=Count('charges'),
+        charge_total=Coalesce(
+            Sum('charges__amount'),
+            Value(MONEY_ZERO, output_field=DecimalField(max_digits=12, decimal_places=2)),
+        ),
+    ).order_by('sort_order', 'name')
+    return [
+        {
+            'id': str(c.id),
+            'name': c.name,
+            'charge_count': int(c.charge_count or 0),
+            'charge_total': float(c.charge_total or 0),
+        }
+        for c in cats
+    ]
+
+
+def _serialize_student_extra_charges(student):
+    """Return (charges_list, summary_dict) for a student's extra charges."""
+    if not student:
+        return [], {'total_amount': 0.0, 'total_paid': 0.0, 'total_pending': 0.0, 'count': 0}
+
+    qs = StudentExtraCharge.objects.filter(student=student).select_related(
+        'category', 'admission', 'session', 'branch', 'created_by'
+    ).prefetch_related('payment_allocations__payment').order_by('-charge_date', '-created_at')
+
+    charges_list = []
+    tot_amt = MONEY_ZERO
+    tot_paid = MONEY_ZERO
+
+    for ch in qs:
+        amt = ch.amount or MONEY_ZERO
+        paid = ch.paid_amount or MONEY_ZERO
+        bal = max(MONEY_ZERO, amt - paid)
+        tot_amt += amt
+        tot_paid += paid
+        dt_local = timezone.localtime(ch.charge_date) if ch.charge_date else None
+        active_receipts = [
+            {
+                'id': str(a.payment_id),
+                'receipt_number': a.payment.receipt_number,
+                'amount': float(a.allocated_amount or MONEY_ZERO),
+            }
+            for a in ch.payment_allocations.all()
+            if a.payment_id and not a.payment.is_reversed
+        ]
+        charges_list.append({
+            'id': str(ch.id),
+            'category_id': str(ch.category_id),
+            'category_name': ch.category.name if ch.category else '—',
+            'admission_id': str(ch.admission_id) if ch.admission_id else '',
+            'session_name': ch.session.name if ch.session else (ch.admission.session.name if ch.admission and ch.admission.session else '—'),
+            'standard': ch.admission.standard if ch.admission else '',
+            'title': ch.title or '',
+            'notes': ch.notes or '',
+            'amount': float(amt),
+            'paid_amount': float(paid),
+            'balance_remaining': float(bal),
+            'status': ch.status,
+            'payment_mode': ch.payment_mode or '',
+            'charge_date': dt_local.strftime('%d %b %Y, %I:%M %p') if dt_local else '—',
+            'created_by': ch.created_by.name if ch.created_by else 'System',
+            'has_active_receipt': bool(active_receipts),
+            'receipt_numbers': [r['receipt_number'] for r in active_receipts],
+            'receipts': active_receipts,
+        })
+
+    tot_pend = max(MONEY_ZERO, tot_amt - tot_paid)
+    summary = {
+        'total_amount': float(tot_amt),
+        'total_paid': float(tot_paid),
+        'total_pending': float(tot_pend),
+        'count': len(charges_list),
+    }
+    return charges_list, summary
+
+
+def _serialize_payment_row_for_profile(payment):
+    """Serialize a newly created Payment receipt for instant Receipt History insertion."""
+    if not payment:
+        return None
+    dt_local = timezone.localtime(payment.payment_date) if payment.payment_date else None
+    allocs = [
+        {'installment_no': a.installment.installment_no, 'label': a.installment.label}
+        for a in payment.allocations.select_related('installment').all()
+        if a.installment_id
+    ]
+    ex_allocs = [
+        {'label': ea.display_label, 'amount': float(ea.allocated_amount or MONEY_ZERO)}
+        for ea in payment.extra_charge_allocations.select_related('extra_charge', 'extra_charge__category').all()
+    ]
+    return {
+        'id': str(payment.id),
+        'receipt_number': payment.receipt_number,
+        'payment_date_date': dt_local.strftime('%d %b %Y') if dt_local else '—',
+        'payment_date_time': dt_local.strftime('%I:%M %p') if dt_local else '',
+        'payment_mode': payment.payment_mode,
+        'total_amount': float(payment.total_amount or MONEY_ZERO),
+        'tuition_amount': float(payment.tuition_amount),
+        'extra_charge_amount': float(payment.extra_charge_amount or MONEY_ZERO),
+        'reference_number': payment.reference_number or '',
+        'notes': payment.notes or '',
+        'session_name': payment.session.name if payment.session else '—',
+        'standard': payment.admission.standard if payment.admission else '',
+        'received_by': payment.received_by.name if payment.received_by else 'System',
+        'is_reversed': bool(payment.is_reversed),
+        'allocations': allocs,
+        'extra_allocations': ex_allocs,
+        'modal_url': reverse('payment_receipt_modal', args=[payment.id]),
+        'print_url': reverse('payment_receipt_print', args=[payment.id]),
+        'void_url': reverse('payment_receipt_void', args=[payment.id]),
+    }
+
+
+def _build_extra_charges_ajax_extras(student, admission_id='', payment=None):
+    """Build consolidated profile KPI & session card snapshot for zero-refresh updates."""
+    admissions_list = list(
+        student.admissions.select_related('branch', 'session', 'fee_plan')
+        .prefetch_related('payments', 'fee_plan__installments', 'fee_plan__installments__allocations__payment')
+        .order_by('-created_at')
+    )
+    target_adm = None
+    if admission_id:
+        target_adm = next((a for a in admissions_list if str(a.id) == str(admission_id)), None)
+    if not target_adm:
+        target_adm = next((a for a in admissions_list if a.is_active), None) or (admissions_list[0] if admissions_list else None)
+
+    fin = _build_student_profile_financials(student, current_adm=target_adm, admissions_list=admissions_list)
+    fs = fin['fee_summary']
+
+    serialized_summary = {}
+    for k, v in fs.items():
+        serialized_summary[k] = float(v) if isinstance(v, Decimal) else v
+    serialized_summary['sessions_count'] = len(admissions_list)
+
+    sessions_payload = [
+        {
+            'id': str(adm.id),
+            'session_name': adm.session.name if adm.session else '—',
+            'adm_payable': float(adm.adm_payable),
+            'adm_tuition_payable': float(adm.adm_tuition_payable),
+            'adm_paid': float(adm.adm_paid),
+            'adm_pending': float(adm.adm_pending),
+            'adm_extra_total': float(adm.adm_extra_total),
+            'adm_extra_paid': float(adm.adm_extra_paid),
+            'adm_extra_pending': float(adm.adm_extra_pending),
+            'adm_is_cleared': bool(adm.adm_is_cleared),
+        }
+        for adm in admissions_list
+    ]
+
+    payload = {
+        'profile_snapshot': {
+            'current_admission_id': str(target_adm.id) if target_adm else '',
+            'current_session_name': target_adm.session.name if target_adm and target_adm.session else '',
+            'fee_summary': serialized_summary,
+            'sessions': sessions_payload,
+        }
+    }
+    if payment is not None:
+        payload['payment_id'] = str(payment.id)
+        payload['receipt_number'] = payment.receipt_number
+        payload['payment_row'] = _serialize_payment_row_for_profile(payment)
+    return payload
+
+
+def _create_extra_charge_payment_receipt(
+    *,
+    student,
+    charge,
+    pay_amt,
+    payment_mode,
+    parsed_payment_date,
+    reference_number,
+    notes,
+    current_user,
+):
+    """Create an official Payment receipt and ExtraChargePaymentAllocation inside an active transaction."""
+    pay_adm = charge.admission
+    if not pay_adm:
+        pay_adm = student.admissions.filter(is_active=True).order_by('-created_at').first() or student.admissions.first()
+    pay_branch = charge.branch or (pay_adm.branch if pay_adm else Branch.objects.filter(is_active=True).first())
+    pay_session = charge.session or (pay_adm.session if pay_adm else AcademicSession.objects.filter(is_current=True, isActive=True).first())
+    if not pay_session:
+        pay_session = AcademicSession.objects.first()
+
+    receipt_no = generate_sequential_receipt_number(pay_branch, pay_session)
+    payment = Payment.objects.create(
+        student=student,
+        branch=pay_branch,
+        session=pay_session,
+        admission=pay_adm,
+        receipt_number=receipt_no,
+        total_amount=pay_amt,
+        extra_charge_amount=pay_amt,
+        payment_mode=payment_mode,
+        payment_date=parsed_payment_date,
+        reference_number=reference_number,
+        notes=notes,
+        received_by=current_user,
+        created_by=current_user,
+    )
+    ExtraChargePaymentAllocation.objects.create(
+        payment=payment,
+        extra_charge=charge,
+        charge_label=_format_extra_charge_label(charge),
+        allocated_amount=pay_amt,
+    )
+    return payment
+
+
+def api_manage_extra_charge_categories_view(request):
+    """
+    AJAX/JSON endpoint for managing Extra Charge Categories without page refresh:
+    - GET: list categories with usage stats
+    - POST action=add|edit|delete
+    """
+    current_user = _resolve_current_user(request)
+    if not current_user:
+        return JsonResponse({'success': False, 'error': 'Authentication required.'}, status=401)
+    if request.method == 'GET':
+        if not (
+            has_permission(current_user, 'can_view_students')
+            or has_permission(current_user, 'can_collect_fees')
+            or has_permission(current_user, 'can_edit_students')
+        ):
+            return JsonResponse({'success': False, 'error': 'Access Denied.'}, status=403)
+        return JsonResponse({'success': True, 'categories': _get_extra_charge_categories_with_stats()})
+
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'Method not allowed.'}, status=405)
+
+    if not (has_permission(current_user, 'can_collect_fees') or has_permission(current_user, 'can_edit_students')):
+        return JsonResponse({'success': False, 'error': 'Access Denied: You do not have permission to manage charge categories.'}, status=403)
+
+    try:
+        body = json.loads(request.body.decode('utf-8')) if request.body else {}
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = request.POST
+
+    action = str(body.get('action') or '').strip().lower()
+
+    if action == 'add':
+        name = str(body.get('name') or '').strip()[:150]
+        if not name:
+            return JsonResponse({'success': False, 'error': 'Category name is required.'}, status=400)
+        if ExtraChargeCategory.objects.filter(name__iexact=name, is_active=True).exists():
+            return JsonResponse({'success': False, 'error': f"Category '{name}' already exists."}, status=400)
+        inactive = ExtraChargeCategory.objects.filter(name__iexact=name, is_active=False).first()
+        if inactive:
+            inactive.name = name
+            inactive.is_active = True
+            inactive.save()
+            cat = inactive
+        else:
+            cat = ExtraChargeCategory.objects.create(name=name, is_active=True)
+        return JsonResponse({
+            'success': True,
+            'message': f"Category '{cat.name}' created successfully.",
+            'category': {'id': str(cat.id), 'name': cat.name, 'charge_count': 0, 'charge_total': 0.0},
+            'categories': _get_extra_charge_categories_with_stats(),
+        })
+
+    if action == 'edit':
+        cat_id = str(body.get('id') or '').strip()
+        new_name = str(body.get('name') or '').strip()[:150]
+        if not cat_id or not new_name:
+            return JsonResponse({'success': False, 'error': 'Category ID and new name are required.'}, status=400)
+        cat = ExtraChargeCategory.objects.filter(id=cat_id, is_active=True).first()
+        if not cat:
+            return JsonResponse({'success': False, 'error': 'Category not found.'}, status=404)
+        if ExtraChargeCategory.objects.filter(name__iexact=new_name).exclude(id=cat.id).exists():
+            return JsonResponse({'success': False, 'error': f"Category '{new_name}' already exists."}, status=400)
+        cat.name = new_name
+        cat.save(update_fields=['name', 'updated_at'])
+        cnt = cat.charges.count()
+        tot = float(cat.charges.aggregate(t=Sum('amount'))['t'] or 0)
+        return JsonResponse({
+            'success': True,
+            'message': f"Category renamed to '{cat.name}' successfully.",
+            'category': {'id': str(cat.id), 'name': cat.name, 'charge_count': cnt, 'charge_total': tot},
+            'categories': _get_extra_charge_categories_with_stats(),
+        })
+
+    if action == 'delete':
+        cat_id = str(body.get('id') or '').strip()
+        cat = ExtraChargeCategory.objects.filter(id=cat_id, is_active=True).first()
+        if not cat:
+            return JsonResponse({'success': False, 'error': 'Category not found.'}, status=404)
+        cnt = cat.charges.count()
+        if cnt > 0:
+            tot = float(cat.charges.aggregate(t=Sum('amount'))['t'] or 0)
+            return JsonResponse({
+                'success': False,
+                'protected': True,
+                'charge_count': cnt,
+                'charge_total': tot,
+                'error': f"Category '{cat.name}' has {cnt} recorded charge(s) and is protected from deletion.",
+            }, status=400)
+        cat_name = cat.name
+        cat.delete()
+        return JsonResponse({
+            'success': True,
+            'message': f"Category '{cat_name}' deleted successfully.",
+            'categories': _get_extra_charge_categories_with_stats(),
+        })
+
+    return JsonResponse({'success': False, 'error': 'Invalid category action.'}, status=400)
+
+
+def api_student_extra_charges_view(request, student_id):
+    """
+    AJAX/JSON endpoint for managing Extra Charges on a Student Profile without page refresh.
+    """
+    current_user = _resolve_current_user(request)
+    if not current_user:
+        return JsonResponse({'success': False, 'error': 'Authentication required.'}, status=401)
+
+    student = Student.objects.filter(id=student_id).first()
+    if not student:
+        return JsonResponse({'success': False, 'error': 'Student not found.'}, status=404)
+    if not is_user_authorized_for_student(current_user, student):
+        return JsonResponse({'success': False, 'error': 'Access Denied outside assigned branch.'}, status=403)
+
+    if request.method == 'GET':
+        if not has_permission(current_user, 'can_view_students'):
+            return JsonResponse({'success': False, 'error': 'Access Denied.'}, status=403)
+        charges_list, summary = _serialize_student_extra_charges(student)
+        return JsonResponse({'success': True, 'charges': charges_list, 'summary': summary})
+
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'Method not allowed.'}, status=405)
+
+    if not (has_permission(current_user, 'can_collect_fees') or has_permission(current_user, 'can_edit_students')):
+        return JsonResponse({'success': False, 'error': 'Access Denied: You do not have permission to manage extra charges.'}, status=403)
+
+    try:
+        body = json.loads(request.body.decode('utf-8')) if request.body else {}
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        body = request.POST
+
+    action = str(body.get('action') or '').strip().lower()
+    active_admission_id = str(body.get('active_admission_id') or body.get('admission_id') or '').strip()
+
+    def _parse_optional_payment_datetime(raw_date):
+        raw_date = str(raw_date or '').strip()
+        if not raw_date:
+            return timezone.now()
+        date_only = parse_form_date(raw_date)
+        now_local = timezone.localtime(timezone.now())
+        return date_only.replace(
+            hour=now_local.hour,
+            minute=now_local.minute,
+            second=now_local.second,
+            microsecond=now_local.microsecond,
+        )
+
+    if action == 'add':
+        cat_id = str(body.get('category_id') or '').strip()
+        cat = ExtraChargeCategory.objects.filter(id=cat_id, is_active=True).first()
+        if not cat:
+            return JsonResponse({'success': False, 'error': 'Please select a valid charge category.'}, status=400)
+        try:
+            amount = parse_non_negative_money(body.get('amount'), allow_blank=False)
+            if amount <= MONEY_ZERO:
+                return JsonResponse({'success': False, 'error': 'Charge amount must be greater than zero.'}, status=400)
+            paid_amount = parse_non_negative_money(body.get('paid_amount', 0), allow_blank=True)
+        except ValueError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
+        if paid_amount > amount:
+            return JsonResponse({'success': False, 'error': 'Paid amount cannot exceed charge amount.'}, status=400)
+        if paid_amount > MONEY_ZERO and not has_permission(current_user, 'can_collect_fees'):
+            return JsonResponse({'success': False, 'error': 'Access Denied: You do not have permission to collect fees.'}, status=403)
+
+        admission_id = str(body.get('admission_id') or '').strip()
+        if admission_id == 'UNASSIGNED':
+            adm = None
+        elif admission_id:
+            adm = student.admissions.select_related('branch', 'session').filter(id=admission_id).first()
+            if not adm:
+                return JsonResponse({'success': False, 'error': 'Selected academic session enrollment not found.'}, status=404)
+        else:
+            adm_base = student.admissions.select_related('branch', 'session')
+            if _is_branch_restricted(current_user):
+                adm_base = adm_base.filter(branch_id=current_user.branch_id) if current_user.branch_id else student.admissions.none()
+            adm = adm_base.filter(is_active=True).order_by('-created_at').first() or adm_base.order_by('-created_at').first()
+
+        if adm and not is_user_authorized_for_branch(current_user, adm.branch_id):
+            return JsonResponse({'success': False, 'error': 'Access Denied: You cannot add extra charges outside your assigned branch.'}, status=403)
+
+        if adm and adm.branch:
+            branch_obj = adm.branch
+        elif _is_branch_restricted(current_user):
+            branch_obj = Branch.objects.filter(id=current_user.branch_id, is_active=True).first() if current_user.branch_id else None
+        else:
+            scoped_b_id = request.session.get('selected_branch_id')
+            branch_obj = (
+                (Branch.objects.filter(id=scoped_b_id, is_active=True).first() if scoped_b_id and scoped_b_id != 'ALL' else None)
+                or (Branch.objects.filter(id=current_user.branch_id, is_active=True).first() if getattr(current_user, 'branch_id', None) else None)
+                or Branch.objects.filter(is_active=True).first()
+            )
+        if not branch_obj or not is_user_authorized_for_branch(current_user, branch_obj.id):
+            return JsonResponse({'success': False, 'error': 'No authorized active branch found for extra charge.'}, status=403 if branch_obj else 400)
+
+        payment_mode = str(body.get('payment_mode') or '').strip().upper()
+        if payment_mode and payment_mode not in VALID_PAYMENT_MODES:
+            payment_mode = 'CASH'
+        if paid_amount > MONEY_ZERO and not payment_mode:
+            payment_mode = 'CASH'
+
+        reference_number = (str(body.get('reference_number') or '').strip()[:100]) or None
+        charge_notes = str(body.get('notes') or '').strip() or None
+        payment_notes = str(body.get('payment_notes') or '').strip() or charge_notes
+
+        try:
+            parsed_payment_date = _parse_optional_payment_datetime(body.get('payment_date'))
+        except ValueError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
+        created_payment = None
+        with transaction.atomic():
+            charge = StudentExtraCharge(
+                student=student,
+                admission=adm,
+                branch=branch_obj,
+                session=adm.session if adm else None,
+                category=cat,
+                title=str(body.get('title') or '').strip()[:200] or None,
+                amount=amount,
+                paid_amount=paid_amount,
+                payment_mode=payment_mode if paid_amount > MONEY_ZERO else (payment_mode or None),
+                charge_date=timezone.now(),
+                notes=charge_notes,
+                created_by=current_user,
+            )
+            charge.sync_status()
+            charge.save()
+
+            if paid_amount > MONEY_ZERO:
+                created_payment = _create_extra_charge_payment_receipt(
+                    student=student,
+                    charge=charge,
+                    pay_amt=paid_amount,
+                    payment_mode=payment_mode,
+                    parsed_payment_date=parsed_payment_date,
+                    reference_number=reference_number,
+                    notes=payment_notes,
+                    current_user=current_user,
+                )
+
+        invalidate_financial_cache()
+        invalidate_student_cache(student.id)
+
+        charges_list, summary = _serialize_student_extra_charges(student)
+        extras = _build_extra_charges_ajax_extras(student, admission_id=active_admission_id, payment=created_payment)
+        msg = f"Extra charge '{cat.name}' (₹{amount:,.0f}) added successfully."
+        if created_payment:
+            msg = f"Extra charge '{cat.name}' (₹{amount:,.0f}) added and Receipt #{created_payment.receipt_number} generated for ₹{paid_amount:,.0f}."
+        return JsonResponse({
+            'success': True,
+            'message': msg,
+            'charges': charges_list,
+            'summary': summary,
+            'categories': _get_extra_charge_categories_with_stats(),
+            **extras,
+        })
+
+    if action in ('pay', 'mark_paid'):
+        if not has_permission(current_user, 'can_collect_fees'):
+            return JsonResponse({'success': False, 'error': 'Access Denied: You do not have permission to collect fees.'}, status=403)
+        charge_id = str(body.get('charge_id') or '').strip()
+        payment_mode = str(body.get('payment_mode') or 'CASH').strip().upper()
+        if payment_mode not in VALID_PAYMENT_MODES:
+            payment_mode = 'CASH'
+        reference_number = (str(body.get('reference_number') or '').strip()[:100]) or None
+        pay_notes = str(body.get('notes') or '').strip() or None
+        try:
+            parsed_payment_date = _parse_optional_payment_datetime(body.get('payment_date'))
+        except ValueError as exc:
+            return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+
+        with transaction.atomic():
+            charge = StudentExtraCharge.objects.select_for_update().select_related(
+                'category', 'admission', 'session', 'branch'
+            ).filter(id=charge_id, student=student).first()
+            if not charge:
+                return JsonResponse({'success': False, 'error': 'Extra charge record not found.'}, status=404)
+            if not is_user_authorized_for_branch(current_user, charge.branch_id):
+                return JsonResponse({'success': False, 'error': 'Access Denied: You cannot collect extra charges outside your assigned branch.'}, status=403)
+            remaining = charge.balance_remaining
+            if remaining <= MONEY_ZERO:
+                return JsonResponse({'success': False, 'error': 'This extra charge is already fully paid.'}, status=400)
+            raw_pay = body.get('pay_amount')
+            if raw_pay in (None, ''):
+                pay_amt = remaining
+            else:
+                try:
+                    pay_amt = parse_non_negative_money(raw_pay, allow_blank=False)
+                except ValueError as exc:
+                    return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+                if pay_amt <= MONEY_ZERO or pay_amt > remaining:
+                    return JsonResponse({'success': False, 'error': f"Payment must be between ₹1 and ₹{remaining:,.0f}."}, status=400)
+
+            created_payment = _create_extra_charge_payment_receipt(
+                student=student,
+                charge=charge,
+                pay_amt=pay_amt,
+                payment_mode=payment_mode,
+                parsed_payment_date=parsed_payment_date,
+                reference_number=reference_number,
+                notes=pay_notes,
+                current_user=current_user,
+            )
+            charge.paid_amount = (charge.paid_amount or MONEY_ZERO) + pay_amt
+            charge.payment_mode = payment_mode
+            charge.sync_status()
+            charge.save()
+
+        invalidate_financial_cache()
+        invalidate_student_cache(student.id)
+
+        charges_list, summary = _serialize_student_extra_charges(student)
+        extras = _build_extra_charges_ajax_extras(student, admission_id=active_admission_id, payment=created_payment)
+        return JsonResponse({
+            'success': True,
+            'message': f"Payment of ₹{pay_amt:,.0f} recorded on '{charge.category.name}' (Receipt #{created_payment.receipt_number}).",
+            'charges': charges_list,
+            'summary': summary,
+            **extras,
+        })
+
+    if action == 'edit':
+        charge_id = str(body.get('charge_id') or '').strip()
+        cat_id = str(body.get('category_id') or '').strip()
+        with transaction.atomic():
+            charge = StudentExtraCharge.objects.select_for_update().filter(id=charge_id, student=student).first()
+            if not charge:
+                return JsonResponse({'success': False, 'error': 'Extra charge record not found.'}, status=404)
+            if not is_user_authorized_for_branch(current_user, charge.branch_id):
+                return JsonResponse({'success': False, 'error': 'Access Denied: You cannot modify extra charges outside your assigned branch.'}, status=403)
+            if cat_id:
+                cat = ExtraChargeCategory.objects.filter(id=cat_id, is_active=True).first()
+                if not cat:
+                    return JsonResponse({'success': False, 'error': 'Selected category not found.'}, status=400)
+                charge.category = cat
+            if 'admission_id' in body:
+                new_adm_id = str(body.get('admission_id') or '').strip()
+                if new_adm_id == 'UNASSIGNED':
+                    new_adm_id = ''
+                curr_adm_id = str(charge.admission_id or '')
+                if new_adm_id != curr_adm_id:
+                    has_active_rcpt = charge.payment_allocations.filter(payment__is_reversed=False).exists()
+                    if has_active_rcpt:
+                        return JsonResponse({
+                            'success': False,
+                            'error': 'Cannot reassign session for an extra charge with active payment receipts. Void receipt(s) first.'
+                        }, status=400)
+                    if new_adm_id:
+                        new_adm = student.admissions.select_related('session', 'branch').filter(id=new_adm_id).first()
+                        if not new_adm:
+                            return JsonResponse({'success': False, 'error': 'Selected academic session enrollment not found.'}, status=400)
+                        if not is_user_authorized_for_branch(current_user, new_adm.branch_id):
+                            return JsonResponse({'success': False, 'error': 'Access Denied: You cannot move an extra charge to an enrollment outside your assigned branch.'}, status=403)
+                        charge.admission = new_adm
+                        charge.session = new_adm.session
+                        charge.branch = new_adm.branch
+                    else:
+                        charge.admission = None
+                        charge.session = None
+            if 'amount' in body:
+                try:
+                    new_amt = parse_non_negative_money(body.get('amount'), allow_blank=False)
+                except ValueError as exc:
+                    return JsonResponse({'success': False, 'error': str(exc)}, status=400)
+                if new_amt <= MONEY_ZERO:
+                    return JsonResponse({'success': False, 'error': 'Amount must be greater than zero.'}, status=400)
+                if new_amt < (charge.paid_amount or MONEY_ZERO):
+                    return JsonResponse({'success': False, 'error': f"Amount cannot be less than already paid (₹{charge.paid_amount:,.0f})."}, status=400)
+                charge.amount = new_amt
+            if 'title' in body:
+                charge.title = str(body.get('title') or '').strip()[:200] or None
+            if 'notes' in body:
+                charge.notes = str(body.get('notes') or '').strip() or None
+            charge.sync_status()
+            charge.save()
+
+        invalidate_financial_cache()
+        invalidate_student_cache(student.id)
+
+        charges_list, summary = _serialize_student_extra_charges(student)
+        extras = _build_extra_charges_ajax_extras(student, admission_id=active_admission_id)
+        return JsonResponse({
+            'success': True,
+            'message': 'Extra charge updated successfully.',
+            'charges': charges_list,
+            'summary': summary,
+            'categories': _get_extra_charge_categories_with_stats(),
+            **extras,
+        })
+
+    if action == 'delete':
+        charge_id = str(body.get('charge_id') or '').strip()
+        with transaction.atomic():
+            charge = StudentExtraCharge.objects.select_for_update().filter(id=charge_id, student=student).first()
+            if not charge:
+                return JsonResponse({'success': False, 'error': 'Extra charge record not found.'}, status=404)
+            if not is_user_authorized_for_branch(current_user, charge.branch_id):
+                return JsonResponse({'success': False, 'error': 'Access Denied: You cannot delete extra charges outside your assigned branch.'}, status=403)
+            if not is_user_authorized_for_branch(current_user, charge.branch_id):
+                return JsonResponse({'success': False, 'error': 'Access Denied: You cannot delete extra charges outside your assigned branch.'}, status=403)
+            if not is_user_authorized_for_branch(current_user, charge.branch_id):
+                return JsonResponse({'success': False, 'error': 'Access Denied: You cannot delete extra charges outside your assigned branch.'}, status=403)
+            cat_name = charge.category.name if charge.category else 'Charge'
+            active_allocs = list(
+                charge.payment_allocations.select_related('payment').filter(payment__is_reversed=False)
+            )
+            if active_allocs:
+                receipt_list = ', '.join(f"#{a.payment.receipt_number}" for a in active_allocs)
+                return JsonResponse({
+                    'success': False,
+                    'protected': True,
+                    'error': f"Financial Protection Guard: Cannot delete '{cat_name}' because it has active payment receipt(s) ({receipt_list}). Refund/void the receipt(s) first.",
+                }, status=400)
+            charge.delete()
+
+        invalidate_financial_cache()
+        invalidate_student_cache(student.id)
+
+        charges_list, summary = _serialize_student_extra_charges(student)
+        extras = _build_extra_charges_ajax_extras(student, admission_id=active_admission_id)
+        return JsonResponse({
+            'success': True,
+            'message': f"Extra charge '{cat_name}' removed.",
+            'charges': charges_list,
+            'summary': summary,
+            'categories': _get_extra_charge_categories_with_stats(),
+            **extras,
+        })
+
+    return JsonResponse({'success': False, 'error': 'Invalid extra charge action.'}, status=400)
 
 
 

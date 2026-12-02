@@ -190,7 +190,7 @@
         <div class="text-xl font-bold text-blue-900 dark:text-blue-100 mt-1">
           ₹{{ metrics.total_session_fees|floatformat:0|intcomma }}
         </div>
-        <p class="text-[10px] text-muted-foreground mt-0.5">Committed tuition value</p>
+        <p class="text-[10px] text-muted-foreground mt-0.5">Committed fees (Tuition + Extra)</p>
       </div>
 
       <!-- Selected Session Paid Fees Card -->
@@ -428,16 +428,25 @@
               <!-- Total Fees -->
               <td class="whitespace-nowrap font-semibold text-foreground py-3.5 px-4 col-totalFees">
                 ₹{{ item.total_fees|floatformat:0|intcomma }}
+                {% if item.extra_total > 0 %}
+                <span class="block text-[10px] font-normal text-violet-700">+₹{{ item.extra_total|floatformat:0|intcomma }} extra</span>
+                {% endif %}
               </td>
 
               <!-- Paid Fees -->
               <td class="whitespace-nowrap font-semibold text-emerald-600 py-3.5 px-4 col-paidFees">
                 ₹{{ item.paid_fees|floatformat:0|intcomma }}
+                {% if item.extra_paid > 0 %}
+                <span class="block text-[10px] font-normal text-muted-foreground">+₹{{ item.extra_paid|floatformat:0|intcomma }} extra</span>
+                {% endif %}
               </td>
 
               <!-- Pending Fees -->
               <td class="whitespace-nowrap font-semibold text-rose-600 py-3.5 px-4 col-pendingFees">
                 ₹{{ item.pending_fees|floatformat:0|intcomma }}
+                {% if item.extra_pending > 0 %}
+                <span class="block text-[10px] font-normal text-rose-500">+₹{{ item.extra_pending|floatformat:0|intcomma }} extra</span>
+                {% endif %}
               </td>
 
               <!-- Overall Dues -->

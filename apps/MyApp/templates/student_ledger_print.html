@@ -366,6 +366,9 @@
                   <div class="text-right">
                     <span class="text-[10px] text-slate-400 uppercase font-semibold block">Batch Net Fee</span>
                     <span class="font-bold text-slate-800 font-mono">₹{{ batch.net_payable|floatformat:0 }}</span>
+                    {% if batch.extra_total > 0 %}
+                    <span class="text-[9.5px] text-slate-500 block font-mono">Tuition ₹{{ batch.tuition_payable|floatformat:0 }} + Extra ₹{{ batch.extra_total|floatformat:0 }}</span>
+                    {% endif %}
                   </div>
                   <div class="text-right">
                     <span class="text-[10px] text-slate-400 uppercase font-semibold block">Collected</span>
@@ -480,6 +483,57 @@
         </div>
         {% endfor %}
       </div>
+
+      <!-- 4.5 EXTRA CHARGES & ADD-ONS SECTION (IF APPLICABLE) -->
+      {% if extra_charges %}
+      <div class="space-y-3 pt-2 page-break-inside-avoid">
+        <div class="flex items-center justify-between border-b border-slate-200 pb-2">
+          <div class="flex items-center gap-2">
+            <i data-lucide="plus-circle" class="w-4 h-4 text-indigo-600"></i>
+            <h3 class="text-sm font-bold uppercase tracking-wider text-slate-800">
+              Extra Charges &amp; Add-ons
+            </h3>
+          </div>
+          <span class="text-xs font-mono text-slate-600">
+            Total: <strong>₹{{ lifetime_summary.extra_charges_total|floatformat:0 }}</strong> | Paid: <strong class="text-emerald-600">₹{{ lifetime_summary.extra_charges_paid|floatformat:0 }}</strong> | Pending: <strong class="text-rose-600">₹{{ lifetime_summary.extra_charges_pending|floatformat:0 }}</strong>
+          </span>
+        </div>
+        <div class="overflow-x-auto border border-slate-200 rounded-lg">
+          <table class="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr class="bg-slate-100/90 text-slate-600 border-b border-slate-200">
+                <th class="py-2 px-3 font-semibold">Category</th>
+                <th class="py-2 px-3 font-semibold">Description</th>
+                <th class="py-2 px-3 font-semibold">Session</th>
+                <th class="py-2 px-3 font-semibold">Date</th>
+                <th class="py-2 px-3 font-semibold text-right">Amount</th>
+                <th class="py-2 px-3 font-semibold text-right">Paid</th>
+                <th class="py-2 px-3 font-semibold text-right">Balance</th>
+                <th class="py-2 px-3 font-semibold text-center">Status</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              {% for ch in extra_charges %}
+              <tr class="hover:bg-slate-50/50">
+                <td class="py-2 px-3 font-semibold text-slate-800">{{ ch.category_name }}</td>
+                <td class="py-2 px-3 text-slate-600">{{ ch.title|default:"—" }}</td>
+                <td class="py-2 px-3 text-slate-500">{{ ch.session_name }}</td>
+                <td class="py-2 px-3 text-slate-500 font-mono text-[11px]">{{ ch.charge_date|date:"d M Y" }}</td>
+                <td class="py-2 px-3 text-right font-mono text-slate-700">₹{{ ch.amount|floatformat:0 }}</td>
+                <td class="py-2 px-3 text-right font-mono text-emerald-600 font-semibold">₹{{ ch.paid_amount|floatformat:0 }}</td>
+                <td class="py-2 px-3 text-right font-mono {% if ch.balance_remaining > 0 %}text-rose-600 font-semibold{% else %}text-slate-400{% endif %}">₹{{ ch.balance_remaining|floatformat:0 }}</td>
+                <td class="py-2 px-3 text-center">
+                  <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold {% if ch.status == 'PAID' %}bg-emerald-50 text-emerald-700 border border-emerald-200{% elif ch.status == 'PARTIAL' %}bg-amber-50 text-amber-700 border border-amber-200{% else %}bg-rose-50 text-rose-700 border border-rose-200{% endif %}">
+                    {{ ch.status }}
+                  </span>
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      {% endif %}
 
       <!-- 5. PREVIOUS SESSION DUES SECTION (IF APPLICABLE) -->
       {% if previous_dues %}

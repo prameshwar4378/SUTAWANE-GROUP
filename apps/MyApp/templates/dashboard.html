@@ -198,7 +198,11 @@
         ₹{{ session_stats.total_expected_fees|floatformat:0|intcomma }}
       </div>
       <p class="text-[10px] text-muted-foreground mt-0.5">
+        {% if session_stats.extra_expected > 0 %}
+        Tuition ₹{{ session_stats.tuition_expected|floatformat:0|intcomma }} • Extra ₹{{ session_stats.extra_expected|floatformat:0|intcomma }}
+        {% else %}
         Enrolled student commitments
+        {% endif %}
       </p>
     </div>
 
@@ -211,7 +215,11 @@
         ₹{{ session_stats.total_collected_fees|floatformat:0|intcomma }}
       </div>
       <p class="text-[10px] text-muted-foreground mt-0.5">
+        {% if session_stats.extra_collected > 0 or session_stats.extra_expected > 0 %}
+        Tuition ₹{{ session_stats.tuition_collected|floatformat:0|intcomma }} • Extra ₹{{ session_stats.extra_collected|floatformat:0|intcomma }}
+        {% else %}
         Cumulative collections in scope
+        {% endif %}
       </p>
     </div>
 
@@ -224,7 +232,11 @@
         ₹{{ session_stats.total_pending_fees|floatformat:0|intcomma }}
       </div>
       <p class="text-[10px] text-muted-foreground mt-0.5">
+        {% if session_stats.extra_pending > 0 %}
+        Tuition ₹{{ session_stats.tuition_pending|floatformat:0|intcomma }} • Extra ₹{{ session_stats.extra_pending|floatformat:0|intcomma }}
+        {% else %}
         Unpaid student fee balances
+        {% endif %}
       </p>
     </div>
 

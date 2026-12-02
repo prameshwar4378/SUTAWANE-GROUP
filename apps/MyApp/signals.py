@@ -26,6 +26,9 @@ from .models import (
     Installment,
     FeeDiscount,
     PreviousSessionDue,
+    ExtraChargeCategory,
+    StudentExtraCharge,
+    ExtraChargePaymentAllocation,
     Branch,
     AcademicSession,
     SystemSetting,
@@ -121,6 +124,32 @@ def on_fee_structure_changed(sender, instance, **kwargs):
         invalidate_financial_cache()
     except Exception as exc:
         logger.warning("Error in Fee structure cache invalidation signal: %s", exc)
+
+
+@receiver([post_save, post_delete], sender=StudentExtraCharge)
+@receiver([post_save, post_delete], sender=ExtraChargePaymentAllocation)
+def on_extra_charge_changed(sender, instance, **kwargs):
+    """
+    Triggered whenever a StudentExtraCharge or ExtraChargePaymentAllocation is saved or deleted.
+    Purges dashboard, reports, dues, and student caches for real-time consistency.
+    """
+    try:
+        invalidate_financial_cache()
+        invalidate_student_cache()
+    except Exception as exc:
+        logger.warning("Error in ExtraCharge cache invalidation signal: %s", exc)
+
+
+@receiver([post_save, post_delete], sender=ExtraChargeCategory)
+def on_extra_charge_category_changed(sender, instance, **kwargs):
+    """
+    Triggered when ExtraChargeCategory definitions are created, renamed, or deleted.
+    """
+    try:
+        invalidate_financial_cache()
+        invalidate_context_cache()
+    except Exception as exc:
+        logger.warning("Error in ExtraChargeCategory cache invalidation signal: %s", exc)
 
 
 @receiver([post_save, post_delete], sender=FeeDiscount)

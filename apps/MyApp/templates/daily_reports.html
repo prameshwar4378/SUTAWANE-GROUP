@@ -53,7 +53,7 @@
       {% if is_developer or is_class_owner or user_permissions.can_export_reports %}
       <!-- Export to Excel -->
       <a
-        href="?mode={{ active_mode }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&export=excel"
+        href="?mode={{ active_mode }}&head={{ active_head|default:'COMBINED' }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&export=excel"
         class="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-emerald-500/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-medium transition-colors"
       >
         <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-emerald-600"></i>
@@ -62,7 +62,7 @@
 
       <!-- Export to PDF -->
       <a
-        href="?mode={{ active_mode }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&export=pdf"
+        href="?mode={{ active_mode }}&head={{ active_head|default:'COMBINED' }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&export=pdf"
         class="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-rose-500/40 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-medium transition-colors"
       >
         <i data-lucide="file-text" class="w-3.5 h-3.5 text-rose-600"></i>
@@ -101,8 +101,27 @@
           </button>
         </div>
 
-        <!-- Scope Selectors (Branch & Session) -->
+        <!-- Scope Selectors (Head, Branch & Session) -->
         <div class="flex flex-wrap items-center gap-2">
+          <!-- 1-Click Fee Head Switcher -->
+          <div class="inline-flex items-center bg-muted/60 p-1 rounded-lg border gap-1">
+            <button
+              type="button"
+              onclick="switchReportHead('COMBINED')"
+              class="px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer {% if active_head == 'COMBINED' or not active_head %}bg-background text-foreground shadow-xs{% else %}text-muted-foreground hover:text-foreground{% endif %}"
+            >Combined</button>
+            <button
+              type="button"
+              onclick="switchReportHead('TUITION')"
+              class="px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer {% if active_head == 'TUITION' %}bg-background text-foreground shadow-xs{% else %}text-muted-foreground hover:text-foreground{% endif %}"
+            >Tuition Only</button>
+            <button
+              type="button"
+              onclick="switchReportHead('EXTRA')"
+              class="px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer {% if active_head == 'EXTRA' %}bg-background text-foreground shadow-xs{% else %}text-muted-foreground hover:text-foreground{% endif %}"
+            >Extra Add-ons</button>
+          </div>
+
           <!-- Branch Selector -->
           {% if is_branch_manager and current_user.branch and user_permissions.restricted_to_assigned_branch %}
           <div class="flex items-center gap-1.5 bg-muted/60 border rounded-lg px-2.5 py-1.5 text-xs shadow-xs text-muted-foreground" title="Scope locked to your assigned branch">
@@ -148,6 +167,7 @@
       <!-- Mode-Specific Input Selectors -->
       <div class="flex flex-wrap items-center gap-3 pt-3 border-t">
         <input type="hidden" name="mode" id="reportModeInput" value="{{ active_mode }}">
+        <input type="hidden" name="head" id="reportHeadInput" value="{{ active_head|default:'COMBINED' }}">
         <input type="hidden" name="table_tab" value="{{ table_tab }}">
 
         {% if active_mode == 'DAILY' %}
@@ -231,10 +251,10 @@
 
   <!-- 4 Executive Summary KPI Cards -->
   <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-    <!-- Total Realized Collections -->
+    <!-- Total Fees Collected -->
     <div class="p-4 bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-300 dark:border-emerald-800 rounded-xl shadow-xs">
       <div class="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center justify-between">
-        <span>Fee Collections Realized</span>
+        <span>Fees Collected</span>
         <i data-lucide="trending-up" class="w-4 h-4 text-emerald-600"></i>
       </div>
       <div class="text-2xl font-black text-emerald-700 dark:text-emerald-300 mt-2">
@@ -242,6 +262,13 @@
       </div>
       <p class="text-xs text-emerald-700/80 dark:text-emerald-400/80 mt-1 font-medium">
         {{ summary.collectionsCount }} receipts issued
+        {% if active_head == 'COMBINED' and summary.extraCollections > 0 %}
+          • T: ₹{{ summary.tuitionCollections|floatformat:0|intcomma }} | E: ₹{{ summary.extraCollections|floatformat:0|intcomma }}
+        {% elif active_head == 'EXTRA' %}
+          (Extra Add-ons Only)
+        {% elif active_head == 'TUITION' %}
+          (Tuition Only)
+        {% endif %}
       </p>
     </div>
 
@@ -262,7 +289,7 @@
     <!-- Net Cash Movement -->
     <div class="p-4 border rounded-xl shadow-xs {% if summary.isProfit %}bg-emerald-50 dark:bg-emerald-950/30 border-emerald-400 dark:border-emerald-700{% else %}bg-rose-50 dark:bg-rose-950/30 border-rose-400 dark:border-rose-700{% endif %}">
       <div class="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center justify-between">
-        <span>Net Operating Profit / Loss</span>
+        <span>Net Income</span>
         {% if summary.isProfit %}
           <i data-lucide="arrow-up-right" class="w-4 h-4 text-emerald-600"></i>
         {% else %}
@@ -273,7 +300,7 @@
         ₹{{ summary.netMovement|floatformat:0|intcomma }}
       </div>
       <p class="text-xs text-muted-foreground mt-1 font-medium">
-        {% if summary.isProfit %}Surplus inflow balance{% else %}Deficit outflow exceeded{% endif %}
+        {% if summary.isProfit %}Net profit (Collections − Expenses){% else %}Expenses exceeded collections{% endif %}
       </p>
     </div>
 
@@ -296,19 +323,19 @@
   <div class="flex flex-wrap items-center justify-between gap-4 border-b pb-2 no-print">
     <div class="flex items-center gap-2">
       <a
-        href="?mode={{ active_mode }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&table_tab=ALL"
+        href="?mode={{ active_mode }}&head={{ active_head|default:'COMBINED' }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&table_tab=ALL"
         class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors {% if table_tab == 'ALL' %}bg-primary text-primary-foreground shadow-xs{% else %}text-muted-foreground hover:bg-muted hover:text-foreground{% endif %}"
       >
         <span>All Ledgers (Dual View)</span>
       </a>
       <a
-        href="?mode={{ active_mode }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&table_tab=COLLECTIONS"
+        href="?mode={{ active_mode }}&head={{ active_head|default:'COMBINED' }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&table_tab=COLLECTIONS"
         class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors {% if table_tab == 'COLLECTIONS' %}bg-primary text-primary-foreground shadow-xs{% else %}text-muted-foreground hover:bg-muted hover:text-foreground{% endif %}"
       >
         <span>Fee Collections ({{ collections|length }})</span>
       </a>
       <a
-        href="?mode={{ active_mode }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&table_tab=EXPENSES"
+        href="?mode={{ active_mode }}&head={{ active_head|default:'COMBINED' }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&table_tab=EXPENSES"
         class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors {% if table_tab == 'EXPENSES' %}bg-primary text-primary-foreground shadow-xs{% else %}text-muted-foreground hover:bg-muted hover:text-foreground{% endif %}"
       >
         <span>Center Expenditures ({{ expenses|length }})</span>
@@ -333,8 +360,8 @@
           type="text"
           name="q_col"
           value="{{ q_col }}"
-          placeholder="Search student, receipt, roll..."
-          hx-get="{% url 'daily_reports' %}?table=collections&mode={{ active_mode }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}"
+          placeholder="Search student, receipt, item..."
+          hx-get="{% url 'daily_reports' %}?table=collections&mode={{ active_mode }}&head={{ active_head|default:'COMBINED' }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}"
           hx-target="#collectionsTableBody"
           hx-trigger="keyup changed delay:300ms, search"
           class="h-8 pl-8 pr-3 w-full rounded-md border border-input bg-background text-xs placeholder:text-muted-foreground focus:ring-1 focus:ring-primary focus:outline-none"
@@ -351,6 +378,7 @@
             <th class="py-2.5 px-3 text-left font-semibold text-white">Student Name</th>
             <th class="py-2.5 px-3 text-center font-semibold text-white">Roll No</th>
             <th class="py-2.5 px-3 text-left font-semibold text-white">Class / Course</th>
+            <th class="py-2.5 px-3 text-left font-semibold text-white">Fee Head &amp; Details</th>
             <th class="py-2.5 px-3 text-center font-semibold text-white">Mode</th>
             <th class="py-2.5 px-3 text-left font-semibold text-white">Received By</th>
             <th class="py-2.5 px-3 text-center font-semibold text-white">Payment Date</th>
@@ -363,7 +391,7 @@
         </tbody>
         <tfoot>
           <tr class="bg-muted/30 font-bold border-t-2">
-            <td colspan="8" class="py-2.5 px-3 text-xs uppercase text-foreground">Total Realized Inflows</td>
+            <td colspan="9" class="py-2.5 px-3 text-xs uppercase text-foreground">Total Fees Collected</td>
             <td class="py-2.5 px-3 text-right font-black text-sm text-emerald-700 dark:text-emerald-400">
               ₹{{ summary.totalCollections|floatformat:0|intcomma }}
             </td>
@@ -500,11 +528,11 @@
             <div class="text-[10px] text-muted-foreground">{{ summary.expensesCount }} vouchers</div>
           </div>
           <div>
-            <div class="text-[10px] font-bold text-muted-foreground uppercase">Net Operating Balance</div>
+            <div class="text-[10px] font-bold text-muted-foreground uppercase">Net Income</div>
             <div class="text-lg font-black {% if summary.isProfit %}text-emerald-700 dark:text-emerald-400{% else %}text-rose-700 dark:text-rose-400{% endif %} mt-0.5">
               ₹{{ summary.netMovement|floatformat:0|intcomma }}
             </div>
-            <div class="text-[10px] text-muted-foreground">{% if summary.isProfit %}Net Surplus{% else %}Net Deficit{% endif %}</div>
+            <div class="text-[10px] text-muted-foreground">{% if summary.isProfit %}Net Profit{% else %}Net Loss{% endif %}</div>
           </div>
         </div>
 
@@ -512,7 +540,7 @@
         <div class="space-y-4 text-xs">
           <div>
             <h4 class="font-bold text-foreground mb-2 flex items-center justify-between">
-              <span>Fee Collections Realized</span>
+              <span>Fees Collected</span>
               <span class="text-muted-foreground">{{ collections|length }} items</span>
             </h4>
             <div class="border rounded-md overflow-hidden">
@@ -522,6 +550,7 @@
                     <th class="py-1.5 px-2 text-left">#</th>
                     <th class="py-1.5 px-2 text-left">Receipt No</th>
                     <th class="py-1.5 px-2 text-left">Student Name</th>
+                    <th class="py-1.5 px-2 text-left">Head</th>
                     <th class="py-1.5 px-2 text-center">Mode</th>
                     <th class="py-1.5 px-2 text-right">Amount (₹)</th>
                   </tr>
@@ -532,17 +561,18 @@
                       <td class="py-1.5 px-2 text-muted-foreground">{{ forloop.counter }}</td>
                       <td class="py-1.5 px-2 font-mono font-bold">{{ p.receipt_number }}</td>
                       <td class="py-1.5 px-2">{{ p.student.full_name|default:"—" }}</td>
+                      <td class="py-1.5 px-2">{{ p.report_head_label|default:"Tuition Fee" }}{% if p.report_extra_items %} ({{ p.report_extra_items }}){% endif %}</td>
                       <td class="py-1.5 px-2 text-center uppercase">{{ p.payment_mode }}</td>
-                      <td class="py-1.5 px-2 text-right font-bold">₹{{ p.total_amount|floatformat:0|intcomma }}</td>
+                      <td class="py-1.5 px-2 text-right font-bold">₹{{ p.report_effective_amount|default:p.total_amount|floatformat:0|intcomma }}</td>
                     </tr>
                   {% empty %}
                     <tr>
-                      <td colspan="5" class="py-3 text-center text-muted-foreground">No fee receipts in this period.</td>
+                      <td colspan="6" class="py-3 text-center text-muted-foreground">No fee receipts in this period.</td>
                     </tr>
                   {% endfor %}
                   {% if collections|length > 10 %}
                     <tr>
-                      <td colspan="5" class="py-1.5 px-2 text-center text-muted-foreground italic font-medium">
+                      <td colspan="6" class="py-1.5 px-2 text-center text-muted-foreground italic font-medium">
                         + {{ collections|length|add:"-10" }} more receipts (see full download or export)
                       </td>
                     </tr>
@@ -631,7 +661,7 @@
       <div class="flex items-center gap-2">
         {% if is_developer or is_class_owner or user_permissions.can_export_reports %}
         <a
-          href="?mode={{ active_mode }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&export=pdf"
+          href="?mode={{ active_mode }}&head={{ active_head|default:'COMBINED' }}&date={{ daily_date }}&month={{ selected_month }}&year={{ selected_year }}&start_date={{ custom_start_date }}&end_date={{ custom_end_date }}{% if selected_branch_id != 'ALL' %}&branch_id={{ selected_branch_id }}{% endif %}{% if selected_session_id != 'ALL' %}&session_id={{ selected_session_id }}{% endif %}&export=pdf"
           class="inline-flex items-center gap-1.5 h-9 px-4 rounded-md border border-rose-500/40 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold transition-colors"
         >
           <i data-lucide="download" class="w-3.5 h-3.5"></i>
@@ -806,6 +836,14 @@
     const modeInput = document.getElementById('reportModeInput');
     if (modeInput) {
       modeInput.value = newMode;
+    }
+    document.getElementById('dailyReportFilterForm').submit();
+  }
+
+  function switchReportHead(newHead) {
+    const headInput = document.getElementById('reportHeadInput');
+    if (headInput) {
+      headInput.value = newHead;
     }
     document.getElementById('dailyReportFilterForm').submit();
   }

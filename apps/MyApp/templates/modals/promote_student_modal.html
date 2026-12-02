@@ -27,6 +27,12 @@
         </p>
         {% endif %}
       </div>
+      {% if same_course_warning %}
+      <div class="p-3 bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 rounded-lg flex items-start gap-2 text-xs">
+        <i data-lucide="alert-triangle" class="w-4 h-4 mt-0.5 flex-shrink-0 text-amber-600"></i>
+        <span>{{ same_course_warning }}</span>
+      </div>
+      {% endif %}
       <div class="flex justify-end gap-2 pt-2">
         <button
           type="button"
@@ -80,6 +86,11 @@
             <span class="font-semibold {% if current_pending_due > 0 %}text-rose-600{% else %}text-emerald-600{% endif %}">
               ₹{{ current_pending_due|floatformat:0 }}
             </span>
+            {% if current_extra_pending > 0 or current_prior_pending > 0 %}
+            <span class="block text-[10px] text-muted-foreground font-mono mt-0.5">
+              Tuition ₹{{ current_tuition_pending|default:0|floatformat:0 }}{% if current_extra_pending > 0 %} + Extra ₹{{ current_extra_pending|floatformat:0 }}{% endif %}{% if current_prior_pending > 0 %} + Prior ₹{{ current_prior_pending|floatformat:0 }}{% endif %}
+            </span>
+            {% endif %}
           </div>
         </div>
       </div>
@@ -126,18 +137,14 @@
         </div>
       </div>
 
-      <!-- Warning if student is already admitted in the target session -->
-      {% if is_already_promoted %}
-      <div class="p-3 bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-400 rounded-lg flex items-start gap-2">
+      <!-- Live Multi-Course / Same-Course Warning (Never blocks multi-course enrollment) -->
+      <div id="promoteCourseWarningBox" class="hidden p-3 rounded-lg flex items-start gap-2 text-xs border">
         <i data-lucide="alert-triangle" class="w-4 h-4 mt-0.5 flex-shrink-0"></i>
-        <div class="text-xs">
-          <p class="font-semibold">Student is already admitted in this academic session!</p>
-          <p class="text-[11px] mt-0.5">
-            {{ student.full_name }} already holds an active enrollment in {{ target_session.name }}. Please select another session.
-          </p>
+        <div>
+          <p id="promoteCourseWarningTitle" class="font-semibold"></p>
+          <p id="promoteCourseWarningText" class="text-[11px] mt-0.5 opacity-90"></p>
         </div>
       </div>
-      {% endif %}
 
       {% if no_future_session %}
       <div class="p-3 bg-blue-500/10 border border-blue-500/30 text-blue-800 dark:text-blue-300 rounded-lg flex items-start gap-2">
@@ -145,7 +152,7 @@
         <div class="text-xs">
           <p class="font-semibold">Notice: Student is currently in the latest academic session ({{ current_admission.session.name }}).</p>
           <p class="text-[11px] mt-0.5">
-            To promote {{ student.full_name }} to the next upcoming session (e.g. 2028-29), please create that session in Academic Sessions first.
+            To promote {{ student.full_name }} to a newer session (e.g. next year), you can create it in Academic Sessions, or promote to another course within {{ current_admission.session.name }} right here.
           </p>
         </div>
       </div>
@@ -250,8 +257,7 @@
         </button>
         <button
           type="submit"
-          {% if is_already_promoted %}disabled{% endif %}
-          class="inline-flex items-center justify-center rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white h-9 px-4 gap-2 transition-colors cursor-pointer shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+          class="inline-flex items-center justify-center rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white h-9 px-4 gap-2 transition-colors cursor-pointer shadow-sm"
         >
           <i data-lucide="sparkles" class="w-4 h-4"></i>
           Confirm Promotion
@@ -264,12 +270,44 @@
 </div>
 
 <script>
+  const PROMOTE_EXISTING_ENROLLMENTS = {{ existing_enrollments_json|default:"[]"|safe }};
+
   function onPromoteStandardChange(select) {
     const selectedOption = select.options[select.selectedIndex];
-    const fee = selectedOption.getAttribute('data-fee');
+    const fee = selectedOption ? selectedOption.getAttribute('data-fee') : null;
     const feeInput = document.getElementById('newTotalFeesInput');
     if (fee && feeInput) {
       feeInput.value = fee;
     }
+    updatePromoteCourseWarning();
   }
+
+  function updatePromoteCourseWarning() {
+    const sessSelect = document.querySelector('#promoteStudentModalBackdrop select[name="target_session_id"]');
+    const stdSelect = document.getElementById('targetStandardSelect');
+    const box = document.getElementById('promoteCourseWarningBox');
+    const titleEl = document.getElementById('promoteCourseWarningTitle');
+    const textEl = document.getElementById('promoteCourseWarningText');
+    if (!sessSelect || !stdSelect || !box || !titleEl || !textEl) return;
+
+    const sessId = sessSelect.value;
+    const stdVal = (stdSelect.value || '').trim();
+    const sessMatches = PROMOTE_EXISTING_ENROLLMENTS.filter(e => String(e.session_id) === String(sessId));
+    const sameCourseMatch = sessMatches.find(e => (e.standard || '').trim().toLowerCase() === stdVal.toLowerCase());
+
+    if (sameCourseMatch) {
+      box.className = 'p-3 rounded-lg flex items-start gap-2 text-xs border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300';
+      titleEl.textContent = `Warning: Student is already enrolled in "${stdVal}" for session ${sameCourseMatch.session_name}!`;
+      textEl.textContent = 'You can still proceed to create an additional enrollment in the same session & course, or select a different course above.';
+    } else if (sessMatches.length > 0) {
+      const existingList = sessMatches.map(e => e.standard).filter(Boolean).join(', ');
+      box.className = 'p-3 rounded-lg flex items-start gap-2 text-xs border bg-blue-500/10 border-blue-500/30 text-blue-800 dark:text-blue-300';
+      titleEl.textContent = `Multi-Course Enrollment in ${sessMatches[0].session_name}`;
+      textEl.textContent = `Student is currently enrolled in "${existingList}". Promoting will add "${stdVal}" as an additional course in this session.`;
+    } else {
+      box.className = 'hidden p-3 rounded-lg flex items-start gap-2 text-xs border';
+    }
+  }
+
+  updatePromoteCourseWarning();
 </script>

@@ -56,7 +56,7 @@
       {% if whatsapp_show_manual_buttons %}
       <button
         type="button"
-        onclick="sendWhatsAppReminder('{{ student.parent_phone }}', '{{ student.full_name|escapejs }}', '{{ student.student_code|escapejs }}', '{{ current_admission.roll_number|default:''|escapejs }}', '{{ current_admission.standard|default:''|escapejs }}', {{ fee_summary.session_pending }}, {{ fee_summary.previous_dues_pending }}, {{ fee_summary.overall_pending }}, '{{ current_admission.branch.name|default:''|escapejs }}', '{{ current_admission.session.name|default:''|escapejs }}')"
+        onclick="triggerStudentProfileWhatsAppReminder()"
         class="inline-flex items-center justify-center rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white h-8 px-3 gap-1.5 transition-colors cursor-pointer shadow-2xs"
         title="Send WhatsApp Fee Alert to Parent"
       >
@@ -68,7 +68,7 @@
       <!-- Collect Fee Button -->
       <button
         type="button"
-        onclick="openCollectFeeModal('{{ student.id }}', '{{ current_admission.id|default:'' }}', '', '{{ fee_summary.session_pending|floatformat:0 }}')"
+        onclick="openCollectFeeModal('{{ student.id }}', '{{ current_admission.id|default:'' }}')"
         class="inline-flex items-center justify-center rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white h-8 px-3.5 gap-1.5 transition-colors cursor-pointer shadow-xs"
         title="Collect Fees for {{ student.full_name }}"
       >
@@ -448,6 +448,8 @@
       {% for adm in all_admissions %}
       <a
         href="{% url 'student_detail' student.id %}?admission_id={{ adm.id }}"
+        data-adm-id="{{ adm.id }}"
+        data-adm-selected="{% if adm.is_selected %}true{% else %}false{% endif %}"
         class="group relative rounded-xl p-4 transition-all duration-200 border-2 cursor-pointer flex flex-col justify-between gap-3.5 text-left
           {% if adm.is_selected %}
             bg-primary text-primary-foreground border-primary shadow-md ring-2 ring-primary/30 ring-offset-2
@@ -554,17 +556,22 @@
         </div>
 
         <!-- Bottom row: Financial snapshot of this specific session -->
-        <div class="pt-2.5 border-t flex items-center justify-between text-xs
+        <div class="pt-2.5 border-t flex items-center justify-between gap-2 text-xs
           {% if adm.is_selected %}border-white/20{% else %}border-border/70{% endif %}"
         >
-          <div class="flex items-center gap-1.5">
-            <span class="{% if adm.is_selected %}text-white/80{% else %}text-muted-foreground{% endif %}">Total Fees:</span>
-            <span class="font-extrabold text-sm {% if adm.is_selected %}text-white{% else %}text-foreground{% endif %}">
-              ₹{{ adm.adm_payable|floatformat:0|intcomma }}
-            </span>
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="{% if adm.is_selected %}text-white/80{% else %}text-muted-foreground{% endif %}">Total Fees:</span>
+              <span data-adm-total="{{ adm.id }}" class="font-extrabold text-sm {% if adm.is_selected %}text-white{% else %}text-foreground{% endif %}">
+                ₹{{ adm.adm_payable|floatformat:0|intcomma }}
+              </span>
+            </div>
+            <div data-adm-extra-meta="{{ adm.id }}" class="{% if adm.adm_extra_total <= 0 %}hidden {% endif %}text-[10px] font-medium truncate {% if adm.is_selected %}text-white/80{% else %}text-muted-foreground{% endif %}">
+              Tuition ₹{{ adm.adm_tuition_payable|floatformat:0|intcomma }} + Extra ₹{{ adm.adm_extra_total|floatformat:0|intcomma }}
+            </div>
           </div>
 
-          <div class="flex items-center gap-1.5">
+          <div data-adm-status-wrap="{{ adm.id }}" class="flex items-center gap-1.5 flex-shrink-0">
             {% if adm.adm_pending > 0 %}
             <span class="inline-flex items-center gap-1 font-bold px-2.5 py-0.5 rounded-md text-xs
               {% if adm.is_selected %}bg-rose-500 text-white shadow-2xs{% else %}bg-rose-50 text-rose-700 border border-rose-200/80{% endif %}"
@@ -613,11 +620,13 @@
           <i data-lucide="credit-card" class="w-4 h-4"></i>
         </div>
       </div>
-      <div class="text-2xl font-black text-blue-950 mt-2">
-        ₹{{ fee_summary.net_payable|floatformat:0|intcomma }}
+      <div id="kpiNetSessionFeesValue" class="text-2xl font-black text-blue-950 mt-2">
+        ₹{{ fee_summary.net_session_fees|floatformat:0|intcomma }}
       </div>
-      <p class="text-[11px] text-muted-foreground mt-0.5">
-        {% if fee_summary.total_discount > 0 %}
+      <p id="kpiNetSessionFeesSub" class="text-[11px] text-muted-foreground mt-0.5 font-medium">
+        {% if fee_summary.session_extra_total > 0 %}
+          Tuition ₹{{ fee_summary.net_payable|floatformat:0|intcomma }} + Extra ₹{{ fee_summary.session_extra_total|floatformat:0|intcomma }}{% if fee_summary.total_discount > 0 %} (₹{{ fee_summary.total_discount|floatformat:0|intcomma }} waiver){% endif %}
+        {% elif fee_summary.total_discount > 0 %}
           ₹{{ fee_summary.total_discount|floatformat:0|intcomma }} waiver applied
         {% else %}
           Total committed tuition
@@ -633,11 +642,15 @@
           <i data-lucide="check-circle-2" class="w-4 h-4"></i>
         </div>
       </div>
-      <div class="text-2xl font-black text-emerald-700 mt-2">
+      <div id="kpiTotalPaidValue" class="text-2xl font-black text-emerald-700 mt-2">
         ₹{{ fee_summary.total_paid|floatformat:0|intcomma }}
       </div>
-      <p class="text-[11px] text-emerald-700/80 mt-0.5 font-medium">
-        {{ fee_summary.paid_percentage }}% collected receipts
+      <p id="kpiTotalPaidSub" class="text-[11px] text-emerald-700/80 mt-0.5 font-medium">
+        {% if fee_summary.session_extra_paid > 0 %}
+          {{ fee_summary.paid_percentage }}% paid (Tuition ₹{{ fee_summary.tuition_paid|floatformat:0|intcomma }} + Extra ₹{{ fee_summary.session_extra_paid|floatformat:0|intcomma }})
+        {% else %}
+          {{ fee_summary.paid_percentage }}% collected receipts
+        {% endif %}
       </p>
     </div>
 
@@ -649,11 +662,21 @@
           <i data-lucide="clock-alert" class="w-4 h-4"></i>
         </div>
       </div>
-      <div class="text-2xl font-black text-rose-600 mt-2">
+      <div id="kpiSessionDueValue" class="text-2xl font-black text-rose-600 mt-2">
         ₹{{ fee_summary.session_pending|floatformat:0|intcomma }}
       </div>
-      <p class="text-[11px] text-muted-foreground mt-0.5">
-        {% if fee_summary.session_pending > 0 %}Pending for this session{% else %}100% Cleared for session{% endif %}
+      <p id="kpiSessionDueSub" class="text-[11px] text-muted-foreground mt-0.5 font-medium">
+        {% if fee_summary.session_pending > 0 %}
+          {% if fee_summary.session_extra_pending > 0 and fee_summary.tuition_pending > 0 %}
+            Tuition ₹{{ fee_summary.tuition_pending|floatformat:0|intcomma }} + Extra ₹{{ fee_summary.session_extra_pending|floatformat:0|intcomma }} pending
+          {% elif fee_summary.session_extra_pending > 0 %}
+            Includes ₹{{ fee_summary.session_extra_pending|floatformat:0|intcomma }} pending extra charges
+          {% else %}
+            Pending for this session
+          {% endif %}
+        {% else %}
+          100% Cleared for session
+        {% endif %}
       </p>
     </div>
 
@@ -665,14 +688,16 @@
           <i data-lucide="wallet" class="w-4 h-4"></i>
         </div>
       </div>
-      <div class="text-2xl font-black text-amber-700 mt-2">
+      <div id="kpiOverallDueValue" class="text-2xl font-black text-amber-700 mt-2">
         ₹{{ fee_summary.overall_pending|floatformat:0|intcomma }}
       </div>
-      <p class="text-[11px] text-amber-700/80 mt-0.5 font-medium">
+      <p id="kpiOverallDueSub" class="text-[11px] text-amber-700/80 mt-0.5 font-medium">
         {% if all_admissions|length > 1 %}
-          All {{ all_admissions|length }} sessions consolidated{% if fee_summary.other_sessions_pending > 0 %} (₹{{ fee_summary.other_sessions_pending|floatformat:0|intcomma }} in other session{% if all_admissions|length > 2 %}s{% endif %}){% endif %}
+          All {{ all_admissions|length }} sessions{% if fee_summary.other_sessions_pending > 0 %} (₹{{ fee_summary.other_sessions_pending|floatformat:0|intcomma }} other){% endif %}{% if fee_summary.all_extra_pending > 0 %} • Incl. ₹{{ fee_summary.all_extra_pending|floatformat:0|intcomma }} extra{% endif %}
         {% elif fee_summary.previous_dues_pending > 0 %}
-          Includes ₹{{ fee_summary.previous_dues_pending|floatformat:0|intcomma }} prior dues
+          Includes ₹{{ fee_summary.previous_dues_pending|floatformat:0|intcomma }} prior dues{% if fee_summary.all_extra_pending > 0 %} + ₹{{ fee_summary.all_extra_pending|floatformat:0|intcomma }} extra{% endif %}
+        {% elif fee_summary.all_extra_pending > 0 %}
+          Includes ₹{{ fee_summary.all_extra_pending|floatformat:0|intcomma }} pending extra charges
         {% else %}
           All sessions consolidated
         {% endif %}
@@ -689,53 +714,57 @@
           <i data-lucide="activity" class="w-4 h-4"></i>
         </span>
         <span class="font-extrabold text-foreground text-sm tracking-tight">Fee Clearance Progress (All Sessions):</span>
-        {% if fee_summary.overall_paid_percentage >= 100 %}
-          <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-600 text-white shadow-xs">
-            <i data-lucide="check-check" class="w-3.5 h-3.5"></i>
-            <span>100% Fully Cleared</span>
-          </span>
-        {% elif fee_summary.overall_paid_percentage > 0 %}
-          <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-300 shadow-2xs">
-            <span class="relative flex h-2 w-2">
-              <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+        <span id="progressStatusBadgeWrap">
+          {% if fee_summary.overall_paid_percentage >= 100 %}
+            <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-600 text-white shadow-xs">
+              <i data-lucide="check-check" class="w-3.5 h-3.5"></i>
+              <span>100% Fully Cleared</span>
             </span>
-            <span>{{ fee_summary.overall_paid_percentage }}% Paid</span>
-          </span>
-        {% else %}
-          <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-300 shadow-2xs">
-            <span>0% Paid • Settlement Pending</span>
-          </span>
-        {% endif %}
+          {% elif fee_summary.overall_paid_percentage > 0 %}
+            <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-300 shadow-2xs">
+              <span class="relative flex h-2 w-2">
+                <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+              </span>
+              <span>{{ fee_summary.overall_paid_percentage }}% Paid</span>
+            </span>
+          {% else %}
+            <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-300 shadow-2xs">
+              <span>0% Paid • Settlement Pending</span>
+            </span>
+          {% endif %}
+        </span>
       </div>
 
       <!-- Financial Counter Capsule (Overall Paid / Overall Pending / Overall Total) -->
       <div class="flex items-center flex-wrap gap-2 sm:gap-2.5 text-xs font-mono bg-muted/40 px-3 py-1.5 rounded-lg border border-border/70 self-start sm:self-auto">
         <div class="flex items-center gap-1.5">
           <span class="text-muted-foreground text-[11px]">Paid:</span>
-          <strong class="text-emerald-600 font-bold">₹{{ fee_summary.lifetime_paid_fees|floatformat:0|intcomma }}</strong>
+          <strong id="progressPaidAmount" class="text-emerald-600 font-bold">₹{{ fee_summary.lifetime_paid_fees|floatformat:0|intcomma }}</strong>
         </div>
         <span class="text-muted-foreground/40 font-light">•</span>
         <div class="flex items-center gap-1.5">
           <span class="text-muted-foreground text-[11px]">Pending:</span>
-          <strong class="text-rose-600 font-bold">₹{{ fee_summary.overall_pending|floatformat:0|intcomma }}</strong>
+          <strong id="progressPendingAmount" class="text-rose-600 font-bold">₹{{ fee_summary.overall_pending|floatformat:0|intcomma }}</strong>
         </div>
         <span class="text-muted-foreground/40 font-light">•</span>
         <div class="flex items-center gap-1.5">
           <span class="text-muted-foreground text-[11px]">Total:</span>
-          <strong class="text-foreground font-bold">₹{{ fee_summary.lifetime_total_fees|floatformat:0|intcomma }}</strong>
+          <strong id="progressTotalAmount" class="text-foreground font-bold">₹{{ fee_summary.lifetime_total_fees|floatformat:0|intcomma }}</strong>
         </div>
       </div>
     </div>
 
     <!-- The Progress Bar Track (24px height, encapsulated pill, solid emerald gradient) -->
     <div
+      id="progressTrack"
       class="w-full h-6 rounded-full overflow-hidden flex relative shadow-inner border border-slate-200 p-0.5"
       style="background-color: #f1f5f9;"
       title="Overall Fee Clearance: {{ fee_summary.overall_paid_percentage }}% Paid"
     >
       <!-- Paid Segment -->
       <div
+        id="progressBarFill"
         class="h-full rounded-full transition-all duration-500 flex items-center justify-end pr-2.5 overflow-hidden"
         style="width: {{ fee_summary.overall_paid_percentage|default:0 }}%; min-width: {% if fee_summary.overall_paid_percentage > 0 %}18px{% else %}0px{% endif %}; background: linear-gradient(90deg, #10b981 0%, #059669 60%, #047857 100%) !important; box-shadow: inset 0 1px 1px rgba(255,255,255,0.4), 0 2px 4px rgba(16, 185, 129, 0.35);"
       >
@@ -747,18 +776,17 @@
       </div>
 
       <!-- Remaining Pending Segment -->
-      {% if fee_summary.overall_pending > 0 %}
       <div
-        class="h-full rounded-r-full transition-all duration-500 flex items-center justify-start pl-2 overflow-hidden flex-1"
+        id="progressBarPending"
+        class="h-full rounded-r-full transition-all duration-500 {% if fee_summary.overall_pending <= 0 %}hidden {% endif %}flex items-center justify-start pl-2 overflow-hidden flex-1"
         style="background: repeating-linear-gradient(45deg, rgba(254, 242, 242, 0.8), rgba(254, 242, 242, 0.8) 8px, rgba(254, 226, 226, 0.8) 8px, rgba(254, 226, 226, 0.8) 16px);"
       >
-        {% if fee_summary.overall_paid_percentage < 80 and fee_summary.overall_pending_percentage >= 15 %}
+        {% if fee_summary.overall_pending > 0 and fee_summary.overall_paid_percentage < 80 and fee_summary.overall_pending_percentage >= 15 %}
           <span class="text-[10px] font-bold text-rose-700 whitespace-nowrap select-none font-mono">
             ₹{{ fee_summary.overall_pending|floatformat:0|intcomma }} due
           </span>
         {% endif %}
       </div>
-      {% endif %}
     </div>
 
     <!-- Scale & Legend Labels -->
@@ -768,20 +796,22 @@
         <span>₹0</span>
       </span>
 
-      {% if fee_summary.overall_pending > 0 %}
-        <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200 font-semibold text-[11px]">
-          <i data-lucide="alert-circle" class="w-3 h-3 text-rose-500"></i>
-          <span>Pending: <strong class="font-bold">₹{{ fee_summary.overall_pending|floatformat:0|intcomma }}</strong> ({{ fee_summary.overall_pending_percentage|default:"0.0" }}% remaining)</span>
-        </span>
-      {% else %}
-        <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[11px]">
-          <i data-lucide="check-circle" class="w-3 h-3 text-emerald-600"></i>
-          <span>All Session Fees Paid in Full</span>
-        </span>
-      {% endif %}
+      <span id="progressLegendStatusWrap">
+        {% if fee_summary.overall_pending > 0 %}
+          <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200 font-semibold text-[11px]">
+            <i data-lucide="alert-circle" class="w-3 h-3 text-rose-500"></i>
+            <span>Pending: <strong class="font-bold">₹{{ fee_summary.overall_pending|floatformat:0|intcomma }}</strong> ({{ fee_summary.overall_pending_percentage|default:"0.0" }}% remaining)</span>
+          </span>
+        {% else %}
+          <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[11px]">
+            <i data-lucide="check-circle" class="w-3 h-3 text-emerald-600"></i>
+            <span>All Session Fees Paid in Full</span>
+          </span>
+        {% endif %}
+      </span>
 
       <span class="flex items-center gap-1.5 font-bold text-foreground">
-        <span>₹{{ fee_summary.lifetime_total_fees|floatformat:0|intcomma }}</span>
+        <span id="progressLegendTotalAmount">₹{{ fee_summary.lifetime_total_fees|floatformat:0|intcomma }}</span>
         <span class="w-2 h-2 rounded-full bg-slate-800 inline-block"></span>
       </span>
     </div>
@@ -963,6 +993,152 @@
     </div>
   </div>
 
+  <!-- Extra Charges & Add-ons Card (Zero-Refresh Management) -->
+  <div id="extraChargesCard" class="rounded-xl border border-border bg-card text-card-foreground shadow-sm overflow-hidden">
+    <div class="py-3.5 px-5 bg-muted/20 border-b border-border flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+      <div>
+        <h2 class="text-sm font-bold flex items-center gap-2 text-foreground">
+          <i data-lucide="receipt" class="w-4 h-4 text-primary"></i>
+          <span>Extra Charges &amp; Add-ons</span>
+          <span id="extraChargesCountBadge" class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-normal border border-border bg-background">
+            {{ extra_charges_summary.count|default:0 }} item{{ extra_charges_summary.count|default:0|pluralize }}
+          </span>
+        </h2>
+        <p class="text-[11px] text-muted-foreground mt-0.5">
+          Track study materials, ID cards, lab fees, exam forms, and other non-tuition student charges without affecting tuition ledgers.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="flex items-center gap-1.5 text-[11px] font-mono bg-background border border-border rounded-lg px-2.5 py-1">
+          <span class="text-muted-foreground">Total:</span>
+          <strong id="ecSummaryTotal" class="text-foreground">₹{{ extra_charges_summary.total_amount|default:0|floatformat:0|intcomma }}</strong>
+          <span class="text-border">|</span>
+          <span class="text-muted-foreground">Paid:</span>
+          <strong id="ecSummaryPaid" class="text-emerald-600">₹{{ extra_charges_summary.total_paid|default:0|floatformat:0|intcomma }}</strong>
+          <span class="text-border">|</span>
+          <span class="text-muted-foreground">Pending:</span>
+          <strong id="ecSummaryPending" class="text-rose-600">₹{{ extra_charges_summary.total_pending|default:0|floatformat:0|intcomma }}</strong>
+        </div>
+        <button
+          type="button"
+          onclick="openManageChargeCategoriesModal()"
+          class="inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold h-8 px-3 border border-input bg-background hover:bg-accent text-foreground transition-colors cursor-pointer shadow-2xs"
+          title="Add, rename, or delete charge categories"
+        >
+          <i data-lucide="tags" class="w-3.5 h-3.5 text-primary"></i>
+          <span>Manage Categories</span>
+        </button>
+        {% if is_developer or is_class_owner or user_permissions.can_collect_fees or user_permissions.can_manage_students %}
+        <button
+          type="button"
+          onclick="openAddExtraChargeModal()"
+          id="toggleAddExtraChargeBtn"
+          class="inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold h-8 px-3 bg-primary hover:bg-primary/90 text-primary-foreground transition-colors cursor-pointer shadow-xs"
+        >
+          <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+          <span>Add Extra Charge</span>
+        </button>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- Inline Feedback Alert -->
+    <div id="extraChargesAlert" class="mx-5 mt-3 p-2.5 rounded-lg text-xs font-semibold hidden"></div>
+
+    <div class="overflow-x-auto">
+      <table class="w-full text-xs text-left border-collapse">
+        <thead class="bg-[#28375C] text-white">
+          <tr>
+            <th class="text-left text-white font-semibold py-3 px-4 whitespace-nowrap">Category</th>
+            <th class="text-left text-white font-semibold py-3 px-4 whitespace-nowrap">Description</th>
+            <th class="text-left text-white font-semibold py-3 px-4 whitespace-nowrap">Date</th>
+            <th class="text-right text-white font-semibold py-3 px-4 whitespace-nowrap">Amount</th>
+            <th class="text-right text-white font-semibold py-3 px-4 whitespace-nowrap">Paid</th>
+            <th class="text-right text-white font-semibold py-3 px-4 whitespace-nowrap">Balance</th>
+            <th class="text-center text-white font-semibold py-3 px-4 whitespace-nowrap">Status</th>
+            <th class="text-right text-white font-semibold py-3 px-4 whitespace-nowrap">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="extraChargesTableBody" class="divide-y divide-border">
+          {% for ch in extra_charges_list %}
+          <tr
+            class="hover:bg-muted/30 transition-colors"
+            data-charge-id="{{ ch.id }}"
+            data-category-id="{{ ch.category_id }}"
+            data-admission-id="{{ ch.admission_id }}"
+            data-charge-label="{{ ch.category_name }}{% if ch.title %} — {{ ch.title }}{% endif %}"
+            data-title="{{ ch.title }}"
+            data-amount="{{ ch.amount }}"
+            data-paid="{{ ch.paid_amount }}"
+            data-notes="{{ ch.notes }}"
+            data-has-receipt="{% if ch.has_active_receipt %}true{% else %}false{% endif %}"
+            data-receipt-list="{% for r in ch.receipts %}{{ r.id }}::{{ r.receipt_number }}::{{ r.amount|floatformat:0 }}{% if not forloop.last %}||{% endif %}{% endfor %}"
+          >
+            <td class="py-3 px-4 font-semibold text-foreground whitespace-nowrap">
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-primary/10 text-primary border border-primary/20">
+                {{ ch.category_name }}
+              </span>
+            </td>
+            <td class="py-3 px-4 text-xs text-muted-foreground">
+              {{ ch.title|default:"—" }}
+              {% if ch.session_name and ch.session_name != '—' %}
+              <span class="ml-1 text-[10px] font-mono text-muted-foreground/80">({{ ch.session_name }})</span>
+              {% endif %}
+            </td>
+            <td class="py-3 px-4 text-xs font-mono text-muted-foreground whitespace-nowrap">{{ ch.charge_date }}</td>
+            <td class="py-3 px-4 text-right font-mono font-semibold text-foreground whitespace-nowrap">₹{{ ch.amount|floatformat:0|intcomma }}</td>
+            <td class="py-3 px-4 text-right font-mono font-semibold text-emerald-600 whitespace-nowrap">
+              <div>₹{{ ch.paid_amount|floatformat:0|intcomma }}</div>
+              {% if ch.receipts %}
+              <div class="flex flex-wrap justify-end gap-1 mt-0.5">
+                {% for r in ch.receipts %}
+                <button type="button" onclick="openReceiptModal('{{ r.id }}')" class="text-[10px] font-mono text-primary hover:underline cursor-pointer" title="View Receipt #{{ r.receipt_number }}">
+                  #{{ r.receipt_number }}
+                </button>
+                {% endfor %}
+              </div>
+              {% endif %}
+            </td>
+            <td class="py-3 px-4 text-right font-mono font-bold {% if ch.balance_remaining > 0 %}text-rose-600{% else %}text-emerald-600{% endif %} whitespace-nowrap">
+              ₹{{ ch.balance_remaining|floatformat:0|intcomma }}
+            </td>
+            <td class="py-3 px-4 text-center whitespace-nowrap">
+              {% if ch.status == 'PAID' %}
+              <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 border border-emerald-500/30">PAID</span>
+              {% elif ch.status == 'PARTIAL' %}
+              <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 border border-amber-500/30">PARTIAL</span>
+              {% else %}
+              <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-700 border border-rose-500/30">PENDING</span>
+              {% endif %}
+            </td>
+            <td class="py-3 px-4 text-right whitespace-nowrap">
+              <div class="inline-flex items-center gap-1.5">
+                {% if ch.balance_remaining > 0 %}
+                <button type="button" onclick="openCollectExtraChargeModal('{{ ch.id }}', '{{ ch.admission_id|escapejs }}', '{{ ch.balance_remaining }}')" class="h-7 px-2.5 rounded-md text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer transition-colors shadow-2xs" title="Collect payment with official receipt">
+                  Collect
+                </button>
+                {% endif %}
+                <button type="button" onclick="openEditExtraChargeModal('{{ ch.id }}')" class="h-7 px-2 rounded-md text-[11px] font-semibold border border-input bg-background hover:bg-accent text-foreground cursor-pointer transition-colors" title="Edit Extra Charge">
+                  Edit
+                </button>
+                <button type="button" onclick="deleteExtraCharge('{{ ch.id }}')" class="h-7 px-2 rounded-md text-[11px] font-semibold border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer transition-colors" title="Delete Extra Charge">
+                  Delete
+                </button>
+              </div>
+            </td>
+          </tr>
+          {% empty %}
+          <tr>
+            <td colspan="8" class="text-center py-7 text-muted-foreground text-xs">
+              No extra charges recorded for this student yet.
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
   <!-- Payment Receipts History Card -->
   <div class="rounded-xl border border-border bg-card text-card-foreground shadow-sm overflow-hidden">
     <div class="py-3.5 px-5 bg-muted/20 border-b border-border flex justify-between items-center">
@@ -970,7 +1146,7 @@
         <h2 class="text-sm font-bold flex items-center gap-2 text-foreground">
           <i data-lucide="history" class="w-4 h-4 text-primary"></i>
           <span>Payment Receipts History</span>
-          <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-normal border border-border bg-background">
+          <span id="paymentReceiptsCountBadge" class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-normal border border-border bg-background">
             {{ payments|length }} voucher{{ payments|length|pluralize }}
           </span>
         </h2>
@@ -992,7 +1168,7 @@
             <th class="text-right text-white font-semibold py-3 px-4 pr-5 whitespace-nowrap">Action</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-border">
+        <tbody id="paymentReceiptsTableBody" class="divide-y divide-border">
           {% for p in payments %}
           <tr class="hover:bg-muted/40 transition-colors {% if p.is_reversed %}opacity-75 bg-rose-50/20{% endif %}">
             <td class="font-mono text-xs font-bold text-primary py-3 px-4 whitespace-nowrap">
@@ -1046,13 +1222,24 @@
               {% endif %}
             </td>
             <td class="text-xs text-muted-foreground py-3 px-4">
-              {% for a in p.allocations.all %}
-              <span class="inline-block bg-muted/60 px-2 py-0.5 rounded text-[11px] font-medium mr-1 my-0.5 border border-border/40">
-                {{ a.installment.label }}: <strong class="text-foreground">₹{{ a.allocated_amount|floatformat:0|intcomma }}</strong>
-              </span>
-              {% empty %}
-              <span>—</span>
-              {% endfor %}
+              {% if p.allocations.all or p.extra_charge_allocations.all %}
+                {% for a in p.allocations.all %}
+                <span class="inline-block bg-muted/60 px-2 py-0.5 rounded text-[11px] font-medium mr-1 my-0.5 border border-border/40">
+                  {{ a.installment.label }}: <strong class="text-foreground">₹{{ a.allocated_amount|floatformat:0|intcomma }}</strong>
+                </span>
+                {% endfor %}
+                {% for ea in p.extra_charge_allocations.all %}
+                <span class="inline-block bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded text-[11px] font-medium mr-1 my-0.5 border" style="border-color: #c7d2fe;">
+                  + {{ ea.display_label }}: <strong style="color: #312e81;">₹{{ ea.allocated_amount|floatformat:0|intcomma }}</strong>
+                </span>
+                {% endfor %}
+              {% elif p.previous_due %}
+                <span class="inline-block bg-amber-50 text-amber-800 px-2 py-0.5 rounded text-[11px] font-medium mr-1 my-0.5 border border-amber-200/80">
+                  Carried Dues ({{ p.previous_due.original_session.name }}): <strong>₹{{ p.total_amount|floatformat:0|intcomma }}</strong>
+                </span>
+              {% else %}
+                <span>—</span>
+              {% endif %}
             </td>
             <td class="text-right py-3 px-4 pr-5 whitespace-nowrap">
               <div class="flex items-center justify-end gap-1.5">
@@ -1938,17 +2125,60 @@
     if (container) container.innerHTML = '';
   }
 
-  function openCollectFeeModal(studentId, admissionId, previousDueId, amount) {
+  window.__studentProfileFin = {
+    studentId: '{{ student.id }}',
+    studentName: '{{ student.full_name|escapejs }}',
+    studentCode: '{{ student.student_code|escapejs }}',
+    parentPhone: '{{ student.parent_phone|default:""|escapejs }}',
+    rollNumber: '{{ current_admission.roll_number|default:""|escapejs }}',
+    standard: '{{ current_admission.standard|default:""|escapejs }}',
+    branchName: '{{ current_admission.branch.name|default:""|escapejs }}',
+    sessionName: '{{ current_admission.session.name|default:""|escapejs }}',
+    admissionId: '{{ current_admission.id|default:"" }}',
+    sessionPending: Number('{{ fee_summary.session_pending|default:0 }}') || 0,
+    prevDuesPending: Number('{{ fee_summary.previous_dues_pending|default:0 }}') || 0,
+    overallPending: Number('{{ fee_summary.overall_pending|default:0 }}') || 0,
+  };
+
+  function triggerStudentProfileWhatsAppReminder() {
+    const f = window.__studentProfileFin || {};
+    sendWhatsAppReminder(
+      f.parentPhone || '',
+      f.studentName || '',
+      f.studentCode || '',
+      f.rollNumber || '',
+      f.standard || '',
+      f.sessionPending || 0,
+      f.prevDuesPending || 0,
+      f.overallPending || 0,
+      f.branchName || '',
+      f.sessionName || ''
+    );
+  }
+
+  function openCollectFeeModal(studentId, admissionId, previousDueId, amount, paymentScope, extraChargeId) {
     let url = `/fees/collect-modal/${studentId}/?`;
     if (admissionId) url += `&admission_id=${encodeURIComponent(admissionId)}`;
     if (previousDueId) url += `&previous_due_id=${encodeURIComponent(previousDueId)}`;
     if (amount) url += `&amount=${encodeURIComponent(amount)}`;
+    if (paymentScope) url += `&scope=${encodeURIComponent(paymentScope)}`;
+    if (extraChargeId) url += `&extra_charge_id=${encodeURIComponent(extraChargeId)}`;
     loadModal('collectFeeModalContainer', url);
+  }
+
+  function openCollectExtraChargeModal(chargeId, admissionId, balance) {
+    const admId = admissionId || EC_ADMISSION_ID || '';
+    const amt = balance ? String(Math.round(Number(balance))) : '';
+    openCollectFeeModal(EC_STUDENT_ID, admId, '', amt, 'EXTRA_CHARGE', chargeId);
   }
 
   function closeCollectFeeModal() {
     const container = document.getElementById('collectFeeModalContainer');
     if (container) container.innerHTML = '';
+    if (window.__reloadProfileOnModalClose) {
+      window.__reloadProfileOnModalClose = false;
+      window.location.reload();
+    }
   }
 
   function openReceiptModal(paymentId) {
@@ -1958,6 +2188,10 @@
   function closeReceiptModal() {
     const container = document.getElementById('feeReceiptModalContainer');
     if (container) container.innerHTML = '';
+    if (window.__reloadProfileOnModalClose) {
+      window.__reloadProfileOnModalClose = false;
+      window.location.reload();
+    }
   }
 
   function toggleStatementDropdown(e) {
@@ -1978,6 +2212,17 @@
 
   document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
+      const catModal = document.getElementById('manageChargeCategoriesModal');
+      if (catModal && !catModal.classList.contains('hidden')) {
+        closeManageChargeCategoriesModal();
+        return;
+      }
+      const addEcModal = document.getElementById('addExtraChargeModal');
+      if (addEcModal && !addEcModal.classList.contains('hidden')) {
+        closeAddExtraChargeModal();
+        return;
+      }
+      closeEditExtraChargeModal();
       const menu = document.getElementById('statementDropdownMenu');
       if (menu) menu.classList.add('hidden');
       closeEditAdmissionModal();
@@ -2011,6 +2256,872 @@
       lucide.createIcons();
     }
   });
+
+  // =========================================================================
+  // Extra Charges & Manage Charge Categories (Zero Page Refresh)
+  // =========================================================================
+  const EC_STUDENT_ID = '{{ student.id }}';
+  const EC_ADMISSION_ID = '{{ current_admission.id|default:"" }}';
+  const EC_CHARGES_URL = `/api/students/${EC_STUDENT_ID}/extra-charges/`;
+  const EC_CATS_URL = '{% url "api_manage_extra_charge_categories" %}';
+  let activeChargeCatEditState = null;
+
+  function _ecCsrfToken() {
+    const inp = document.querySelector('[name=csrfmiddlewaretoken]');
+    if (inp && inp.value) return inp.value;
+    const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function _ecEsc(str) {
+    return String(str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');
+  }
+
+  function _ecFmtInr(n) {
+    const val = Math.round(Number(n || 0));
+    return '₹' + val.toLocaleString('en-IN');
+  }
+
+  function showExtraChargesAlert(msg, type) {
+    const box = document.getElementById('extraChargesAlert');
+    if (!box) return;
+    box.className = type === 'error'
+      ? 'mx-5 mt-3 p-2.5 rounded-lg text-xs font-semibold bg-rose-500/10 border border-rose-500/30 text-rose-700'
+      : 'mx-5 mt-3 p-2.5 rounded-lg text-xs font-semibold bg-emerald-500/10 border border-emerald-500/30 text-emerald-700';
+    box.textContent = msg;
+    box.classList.remove('hidden');
+    clearTimeout(box._t);
+    box._t = setTimeout(() => box.classList.add('hidden'), 4500);
+  }
+
+  function toggleEcInitialPaymentFields() {
+    const amtInput = document.getElementById('ecAmountInput');
+    const paidInput = document.getElementById('ecPaidNowInput');
+    const panel = document.getElementById('ecInitialPaymentFields');
+    const dateInput = document.getElementById('ecPaymentDateInput');
+    const amtNum = Math.max(0, Number(amtInput?.value || 0));
+    const paidNum = Math.max(0, Number(paidInput?.value || 0));
+    const dueNum = Math.max(0, amtNum - paidNum);
+
+    const prevAmtEl = document.getElementById('ecAddPreviewAmount');
+    const prevPaidEl = document.getElementById('ecAddPreviewPaid');
+    const prevDueEl = document.getElementById('ecAddPreviewDue');
+    if (prevAmtEl) prevAmtEl.textContent = _ecFmtInr(amtNum);
+    if (prevPaidEl) prevPaidEl.textContent = _ecFmtInr(paidNum);
+    if (prevDueEl) prevDueEl.textContent = _ecFmtInr(dueNum);
+
+    if (!paidInput || !panel) return;
+    const show = paidNum > 0;
+    panel.classList.toggle('hidden', !show);
+    if (show && dateInput && !dateInput.value) {
+      const d = new Date();
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      dateInput.value = `${y}-${m}-${day}`;
+    }
+    if (window.lucide) lucide.createIcons();
+  }
+
+  function setEcPaidNowFull() {
+    const amtInput = document.getElementById('ecAmountInput');
+    const paidInput = document.getElementById('ecPaidNowInput');
+    const amt = Number(amtInput?.value || 0);
+    if (paidInput) {
+      paidInput.value = amt > 0 ? String(amt) : '0';
+      toggleEcInitialPaymentFields();
+    }
+  }
+
+  function showAddExtraChargeModalAlert(msg) {
+    const box = document.getElementById('ecAddModalAlert');
+    if (!box) return;
+    const textEl = document.getElementById('ecAddModalAlertText');
+    if (textEl) {
+      textEl.textContent = msg;
+    } else {
+      box.textContent = msg;
+    }
+    box.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+  }
+
+  function hideAddExtraChargeModalAlert() {
+    const box = document.getElementById('ecAddModalAlert');
+    if (box) box.classList.add('hidden');
+  }
+
+  function openAddExtraChargeModal() {
+    const modal = document.getElementById('addExtraChargeModal');
+    if (!modal) return;
+    hideAddExtraChargeModalAlert();
+    const admSel = document.getElementById('ecAdmissionSelect');
+    if (admSel && EC_ADMISSION_ID && !admSel.value) {
+      admSel.value = EC_ADMISSION_ID;
+    }
+    toggleEcInitialPaymentFields();
+    modal.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+    const sel = document.getElementById('ecCategorySelect');
+    if (sel) setTimeout(() => sel.focus(), 50);
+  }
+
+  function closeAddExtraChargeModal() {
+    const modal = document.getElementById('addExtraChargeModal');
+    if (modal) modal.classList.add('hidden');
+    hideAddExtraChargeModalAlert();
+  }
+
+  function toggleAddExtraChargeForm(forceOpen) {
+    const modal = document.getElementById('addExtraChargeModal');
+    if (!modal) return;
+    const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : modal.classList.contains('hidden');
+    if (shouldOpen) {
+      openAddExtraChargeModal();
+    } else {
+      closeAddExtraChargeModal();
+    }
+  }
+
+  function applyProfileSnapshot(snapshot) {
+    if (!snapshot || !snapshot.fee_summary) return;
+    const fs = snapshot.fee_summary;
+
+    if (window.__studentProfileFin) {
+      window.__studentProfileFin.sessionPending = Number(fs.session_pending || 0);
+      window.__studentProfileFin.prevDuesPending = Number(fs.previous_dues_pending || 0);
+      window.__studentProfileFin.overallPending = Number(fs.overall_pending || 0);
+    }
+
+    // 1. Update 4 Financial KPI Cards
+    const netVal = document.getElementById('kpiNetSessionFeesValue');
+    const netSub = document.getElementById('kpiNetSessionFeesSub');
+    if (netVal) netVal.textContent = _ecFmtInr(fs.net_session_fees);
+    if (netSub) {
+      if (Number(fs.session_extra_total || 0) > 0) {
+        let s = `Tuition ${_ecFmtInr(fs.net_payable)} + Extra ${_ecFmtInr(fs.session_extra_total)}`;
+        if (Number(fs.total_discount || 0) > 0) s += ` (${_ecFmtInr(fs.total_discount)} waiver)`;
+        netSub.textContent = s;
+      } else if (Number(fs.total_discount || 0) > 0) {
+        netSub.textContent = `${_ecFmtInr(fs.total_discount)} waiver applied`;
+      } else {
+        netSub.textContent = 'Total committed tuition';
+      }
+    }
+
+    const paidVal = document.getElementById('kpiTotalPaidValue');
+    const paidSub = document.getElementById('kpiTotalPaidSub');
+    if (paidVal) paidVal.textContent = _ecFmtInr(fs.total_paid);
+    if (paidSub) {
+      paidSub.textContent = Number(fs.session_extra_paid || 0) > 0
+        ? `${fs.paid_percentage}% paid (Tuition ${_ecFmtInr(fs.tuition_paid)} + Extra ${_ecFmtInr(fs.session_extra_paid)})`
+        : `${fs.paid_percentage}% collected receipts`;
+    }
+
+    const sessDueVal = document.getElementById('kpiSessionDueValue');
+    const sessDueSub = document.getElementById('kpiSessionDueSub');
+    if (sessDueVal) sessDueVal.textContent = _ecFmtInr(fs.session_pending);
+    if (sessDueSub) {
+      if (Number(fs.session_pending || 0) > 0) {
+        if (Number(fs.session_extra_pending || 0) > 0 && Number(fs.tuition_pending || 0) > 0) {
+          sessDueSub.textContent = `Tuition ${_ecFmtInr(fs.tuition_pending)} + Extra ${_ecFmtInr(fs.session_extra_pending)} pending`;
+        } else if (Number(fs.session_extra_pending || 0) > 0) {
+          sessDueSub.textContent = `Includes ${_ecFmtInr(fs.session_extra_pending)} pending extra charges`;
+        } else {
+          sessDueSub.textContent = 'Pending for this session';
+        }
+      } else {
+        sessDueSub.textContent = '100% Cleared for session';
+      }
+    }
+
+    const overallDueVal = document.getElementById('kpiOverallDueValue');
+    const overallDueSub = document.getElementById('kpiOverallDueSub');
+    if (overallDueVal) overallDueVal.textContent = _ecFmtInr(fs.overall_pending);
+    if (overallDueSub) {
+      const sessCnt = Number(fs.sessions_count || 1);
+      const otherPend = Number(fs.other_sessions_pending || 0);
+      const prevPend = Number(fs.previous_dues_pending || 0);
+      const allExPend = Number(fs.all_extra_pending || 0);
+      if (sessCnt > 1) {
+        let s = `All ${sessCnt} sessions`;
+        if (otherPend > 0) s += ` (${_ecFmtInr(otherPend)} other)`;
+        if (allExPend > 0) s += ` • Incl. ${_ecFmtInr(allExPend)} extra`;
+        overallDueSub.textContent = s;
+      } else if (prevPend > 0) {
+        overallDueSub.textContent = `Includes ${_ecFmtInr(prevPend)} prior dues` + (allExPend > 0 ? ` + ${_ecFmtInr(allExPend)} extra` : '');
+      } else if (allExPend > 0) {
+        overallDueSub.textContent = `Includes ${_ecFmtInr(allExPend)} pending extra charges`;
+      } else {
+        overallDueSub.textContent = 'All sessions consolidated';
+      }
+    }
+
+    // 2. Update Fee Clearance Progress Bar (All Sessions)
+    const pPaid = document.getElementById('progressPaidAmount');
+    const pPend = document.getElementById('progressPendingAmount');
+    const pTot = document.getElementById('progressTotalAmount');
+    const pLegTot = document.getElementById('progressLegendTotalAmount');
+    if (pPaid) pPaid.textContent = _ecFmtInr(fs.lifetime_paid_fees);
+    if (pPend) pPend.textContent = _ecFmtInr(fs.overall_pending);
+    if (pTot) pTot.textContent = _ecFmtInr(fs.lifetime_total_fees);
+    if (pLegTot) pLegTot.textContent = _ecFmtInr(fs.lifetime_total_fees);
+
+    const pct = Number(fs.overall_paid_percentage || 0);
+    const remPct = Number(fs.overall_pending_percentage || 0);
+    const barFill = document.getElementById('progressBarFill');
+    const barPend = document.getElementById('progressBarPending');
+    const track = document.getElementById('progressTrack');
+    if (track) track.title = `Overall Fee Clearance: ${pct}% Paid`;
+    if (barFill) {
+      barFill.style.width = `${pct}%`;
+      barFill.style.minWidth = pct > 0 ? '18px' : '0px';
+      barFill.innerHTML = pct >= 15
+        ? `<span class="text-[11px] font-black text-white whitespace-nowrap tracking-wider drop-shadow-xs select-none">${pct}% Paid</span>`
+        : '';
+    }
+    if (barPend) {
+      const hasPend = Number(fs.overall_pending || 0) > 0;
+      barPend.classList.toggle('hidden', !hasPend);
+      barPend.innerHTML = (hasPend && pct < 80 && remPct >= 15)
+        ? `<span class="text-[10px] font-bold text-rose-700 whitespace-nowrap select-none font-mono">${_ecFmtInr(fs.overall_pending)} due</span>`
+        : '';
+    }
+
+    const badgeWrap = document.getElementById('progressStatusBadgeWrap');
+    if (badgeWrap) {
+      if (pct >= 100) {
+        badgeWrap.innerHTML = `<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-600 text-white shadow-xs"><i data-lucide="check-check" class="w-3.5 h-3.5"></i><span>100% Fully Cleared</span></span>`;
+      } else if (pct > 0) {
+        badgeWrap.innerHTML = `<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-50 text-emerald-700 border border-emerald-300 shadow-2xs"><span class="relative flex h-2 w-2"><span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span><span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span></span><span>${pct}% Paid</span></span>`;
+      } else {
+        badgeWrap.innerHTML = `<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-300 shadow-2xs"><span>0% Paid • Settlement Pending</span></span>`;
+      }
+    }
+
+    const legendWrap = document.getElementById('progressLegendStatusWrap');
+    if (legendWrap) {
+      if (Number(fs.overall_pending || 0) > 0) {
+        legendWrap.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200 font-semibold text-[11px]"><i data-lucide="alert-circle" class="w-3 h-3 text-rose-500"></i><span>Pending: <strong class="font-bold">${_ecFmtInr(fs.overall_pending)}</strong> (${remPct.toFixed(1)}% remaining)</span></span>`;
+      } else {
+        legendWrap.innerHTML = `<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[11px]"><i data-lucide="check-circle" class="w-3 h-3 text-emerald-600"></i><span>All Session Fees Paid in Full</span></span>`;
+      }
+    }
+
+    // 3. Update Session Switcher Cards
+    (snapshot.sessions || []).forEach(s => {
+      const card = document.querySelector(`a[data-adm-id="${s.id}"]`);
+      const isSelected = card ? card.getAttribute('data-adm-selected') === 'true' : false;
+      const totEl = document.querySelector(`[data-adm-total="${s.id}"]`);
+      if (totEl) totEl.textContent = _ecFmtInr(s.adm_payable);
+      const metaEl = document.querySelector(`[data-adm-extra-meta="${s.id}"]`);
+      if (metaEl) {
+        if (Number(s.adm_extra_total || 0) > 0) {
+          metaEl.textContent = `Tuition ${_ecFmtInr(s.adm_tuition_payable)} + Extra ${_ecFmtInr(s.adm_extra_total)}`;
+          metaEl.classList.remove('hidden');
+        } else {
+          metaEl.classList.add('hidden');
+        }
+      }
+      const statWrap = document.querySelector(`[data-adm-status-wrap="${s.id}"]`);
+      if (statWrap) {
+        if (Number(s.adm_pending || 0) > 0) {
+          const cls = isSelected ? 'bg-rose-500 text-white shadow-2xs' : 'bg-rose-50 text-rose-700 border border-rose-200/80';
+          statWrap.innerHTML = `<span class="inline-flex items-center gap-1 font-bold px-2.5 py-0.5 rounded-md text-xs ${cls}"><i data-lucide="clock-alert" class="w-3.5 h-3.5"></i><span>Due: ${_ecFmtInr(s.adm_pending)}</span></span>`;
+        } else if (Number(s.adm_payable || 0) > 0) {
+          const cls = isSelected ? 'bg-emerald-500 text-white shadow-2xs' : 'bg-emerald-50 text-emerald-700 border border-emerald-200/80';
+          statWrap.innerHTML = `<span class="inline-flex items-center gap-1 font-bold px-2.5 py-0.5 rounded-md text-xs ${cls}"><i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i><span>100% Cleared ✓</span></span>`;
+        } else {
+          statWrap.innerHTML = `<span class="text-xs text-muted-foreground italic">No Fee Plan</span>`;
+        }
+      }
+    });
+
+    if (window.lucide) lucide.createIcons();
+  }
+
+  function prependReceiptRow(p) {
+    if (!p) return;
+    const tbody = document.getElementById('paymentReceiptsTableBody');
+    const badge = document.getElementById('paymentReceiptsCountBadge');
+    if (tbody) {
+      const emptyRow = tbody.querySelector('td[colspan]');
+      if (emptyRow) emptyRow.closest('tr')?.remove();
+
+      const allocBadges = [
+        ...(p.allocations || []).map(a => `<span class="inline-block bg-muted/60 px-2 py-0.5 rounded text-[11px] font-medium mr-1 my-0.5 border border-border/40">${_ecEsc(a.label)}</span>`),
+        ...(p.extra_allocations || []).map(ea => `<span class="inline-block bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded text-[11px] font-medium mr-1 my-0.5 border" style="border-color:#c7d2fe;">+ ${_ecEsc(ea.label)}: <strong style="color:#312e81;">${_ecFmtInr(ea.amount)}</strong></span>`),
+      ].join('') || '<span>—</span>';
+
+      const tr = document.createElement('tr');
+      tr.className = 'hover:bg-muted/40 transition-colors bg-emerald-50/30';
+      tr.innerHTML = `
+        <td class="font-mono text-xs font-bold text-primary py-3 px-4 whitespace-nowrap">
+          <div class="flex items-center gap-1.5">
+            <button type="button" onclick="openReceiptModal('${_ecEsc(p.id)}')" class="hover:underline font-bold text-primary text-xs" title="View Official Receipt">${_ecEsc(p.receipt_number)}</button>
+            <span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">ACTIVE</span>
+          </div>
+        </td>
+        <td class="text-xs text-foreground py-3 px-4 whitespace-nowrap font-mono">${_ecEsc(p.payment_date_date)}, ${_ecEsc(p.payment_date_time)}</td>
+        <td class="py-3 px-4 whitespace-nowrap"><span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-bold font-mono bg-muted text-foreground border border-border">${_ecEsc(p.payment_mode)}</span></td>
+        <td class="text-xs font-mono text-muted-foreground py-3 px-4 whitespace-nowrap">${_ecEsc(p.reference_number || '—')}</td>
+        <td class="font-mono text-right py-3 px-4 whitespace-nowrap text-sm"><span class="font-bold text-emerald-600">${_ecFmtInr(p.total_amount)}</span></td>
+        <td class="text-xs text-foreground py-3 px-4 whitespace-nowrap"><span class="font-bold text-foreground block">${_ecEsc(p.received_by || 'System')}</span></td>
+        <td class="text-xs text-muted-foreground py-3 px-4">${allocBadges}</td>
+        <td class="text-right py-3 px-4 pr-5 whitespace-nowrap">
+          <div class="flex items-center justify-end gap-1.5">
+            <button type="button" onclick="openRefundModal('${_ecEsc(p.id)}', '${_ecEsc(p.receipt_number)}', '${_ecEsc(p.total_amount)}', '${_ecEsc(window.__studentProfileFin?.studentName || '')}')" class="inline-flex items-center justify-center rounded-md text-xs font-semibold h-7 px-2.5 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors cursor-pointer shadow-2xs gap-1" title="Refund / Return Collected Fees">
+              <i data-lucide="rotate-ccw" class="w-3.5 h-3.5 text-rose-600"></i><span>Refund</span>
+            </button>
+            <button type="button" onclick="openReceiptModal('${_ecEsc(p.id)}')" class="inline-flex items-center justify-center rounded-md text-xs font-medium h-7 px-2.5 border border-input bg-background hover:bg-accent transition-colors cursor-pointer shadow-2xs" title="View & Print Official Receipt">
+              <i data-lucide="printer" class="w-3.5 h-3.5 mr-1 text-primary"></i><span>Print</span>
+            </button>
+          </div>
+        </td>
+      `;
+      tbody.prepend(tr);
+    }
+    if (badge) {
+      const m = badge.textContent.match(/\d+/);
+      const nextCount = (m ? Number(m[0]) : 0) + 1;
+      badge.textContent = `${nextCount} voucher${nextCount === 1 ? '' : 's'}`;
+    }
+    if (window.lucide) lucide.createIcons();
+  }
+
+  function renderExtraChargesTable(charges, summary) {
+    const tbody = document.getElementById('extraChargesTableBody');
+    const badge = document.getElementById('extraChargesCountBadge');
+    const totEl = document.getElementById('ecSummaryTotal');
+    const paidEl = document.getElementById('ecSummaryPaid');
+    const pendEl = document.getElementById('ecSummaryPending');
+    if (badge && summary) {
+      badge.textContent = `${summary.count} item${summary.count === 1 ? '' : 's'}`;
+    }
+    if (totEl && summary) totEl.textContent = _ecFmtInr(summary.total_amount);
+    if (paidEl && summary) paidEl.textContent = _ecFmtInr(summary.total_paid);
+    if (pendEl && summary) pendEl.textContent = _ecFmtInr(summary.total_pending);
+    if (!tbody) return;
+
+    if (!charges || charges.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="8" class="text-center py-7 text-muted-foreground text-xs">No extra charges recorded for this student yet.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = charges.map(ch => {
+      const statusBadge = ch.status === 'PAID'
+        ? '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 border border-emerald-500/30">PAID</span>'
+        : (ch.status === 'PARTIAL'
+          ? '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 border border-amber-500/30">PARTIAL</span>'
+          : '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-700 border border-rose-500/30">PENDING</span>');
+      const sessTag = (ch.session_name && ch.session_name !== '—') ? `<span class="ml-1 text-[10px] font-mono text-muted-foreground/80">(${_ecEsc(ch.session_name)})</span>` : '';
+      const receiptChips = (ch.receipts && ch.receipts.length)
+        ? `<div class="flex flex-wrap justify-end gap-1 mt-0.5">${ch.receipts.map(r => `<button type="button" onclick="openReceiptModal('${_ecEsc(r.id)}')" class="text-[10px] font-mono text-primary hover:underline cursor-pointer" title="View Receipt #${_ecEsc(r.receipt_number)}">#${_ecEsc(r.receipt_number)}</button>`).join('')}</div>`
+        : '';
+      const collectBtn = Number(ch.balance_remaining || 0) > 0
+        ? `<button type="button" onclick="openCollectExtraChargeModal('${_ecEsc(ch.id)}', '${_ecEsc(ch.admission_id || '')}', '${_ecEsc(ch.balance_remaining)}')" class="h-7 px-2.5 rounded-md text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer transition-colors shadow-2xs" title="Collect payment with official receipt">Collect</button>`
+        : '';
+      const serializedReceipts = (ch.receipts || [])
+        .map(r => `${r.id}::${r.receipt_number}::${Math.round(Number(r.amount || 0))}`)
+        .join('||');
+      const chargeLabel = ch.title ? `${ch.category_name} — ${ch.title}` : ch.category_name;
+      return `
+        <tr
+          class="hover:bg-muted/30 transition-colors"
+          data-charge-id="${_ecEsc(ch.id)}"
+          data-category-id="${_ecEsc(ch.category_id)}"
+          data-admission-id="${_ecEsc(ch.admission_id || '')}"
+          data-charge-label="${_ecEsc(chargeLabel)}"
+          data-title="${_ecEsc(ch.title || '')}"
+          data-amount="${_ecEsc(ch.amount)}"
+          data-paid="${_ecEsc(ch.paid_amount)}"
+          data-notes="${_ecEsc(ch.notes || '')}"
+          data-has-receipt="${ch.has_active_receipt ? 'true' : 'false'}"
+          data-receipt-list="${_ecEsc(serializedReceipts)}"
+        >
+          <td class="py-3 px-4 font-semibold text-foreground whitespace-nowrap">
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-primary/10 text-primary border border-primary/20">${_ecEsc(ch.category_name)}</span>
+          </td>
+          <td class="py-3 px-4 text-xs text-muted-foreground">${_ecEsc(ch.title || '—')}${sessTag}</td>
+          <td class="py-3 px-4 text-xs font-mono text-muted-foreground whitespace-nowrap">${_ecEsc(ch.charge_date)}</td>
+          <td class="py-3 px-4 text-right font-mono font-semibold text-foreground whitespace-nowrap">${_ecFmtInr(ch.amount)}</td>
+          <td class="py-3 px-4 text-right font-mono font-semibold text-emerald-600 whitespace-nowrap">
+            <div>${_ecFmtInr(ch.paid_amount)}</div>
+            ${receiptChips}
+          </td>
+          <td class="py-3 px-4 text-right font-mono font-bold ${ch.balance_remaining > 0 ? 'text-rose-600' : 'text-emerald-600'} whitespace-nowrap">${_ecFmtInr(ch.balance_remaining)}</td>
+          <td class="py-3 px-4 text-center whitespace-nowrap">${statusBadge}</td>
+          <td class="py-3 px-4 text-right whitespace-nowrap">
+            <div class="inline-flex items-center gap-1.5">
+              ${collectBtn}
+              <button type="button" onclick="openEditExtraChargeModal('${_ecEsc(ch.id)}')" class="h-7 px-2 rounded-md text-[11px] font-semibold border border-input bg-background hover:bg-accent text-foreground cursor-pointer transition-colors" title="Edit Extra Charge">Edit</button>
+              <button type="button" onclick="deleteExtraCharge('${_ecEsc(ch.id)}')" class="h-7 px-2 rounded-md text-[11px] font-semibold border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer transition-colors" title="Delete Extra Charge">Delete</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  async function handleAddExtraCharge(event) {
+    event.preventDefault();
+    hideAddExtraChargeModalAlert();
+    const catId = document.getElementById('ecCategorySelect')?.value || '';
+    const admId = document.getElementById('ecAdmissionSelect')?.value || EC_ADMISSION_ID;
+    const title = document.getElementById('ecTitleInput')?.value.trim() || '';
+    const amount = document.getElementById('ecAmountInput')?.value || '';
+    const paidNow = document.getElementById('ecPaidNowInput')?.value || '0';
+    const paymentMode = document.getElementById('ecPaymentModeSelect')?.value || 'CASH';
+    const paymentDate = document.getElementById('ecPaymentDateInput')?.value || '';
+    const referenceNumber = document.getElementById('ecRefNoInput')?.value.trim() || '';
+    const btn = document.getElementById('ecSubmitAddBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch(EC_CHARGES_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _ecCsrfToken() },
+        body: JSON.stringify({
+          action: 'add',
+          category_id: catId,
+          admission_id: admId,
+          active_admission_id: EC_ADMISSION_ID,
+          title,
+          amount,
+          paid_amount: paidNow,
+          payment_mode: paymentMode,
+          payment_date: paymentDate,
+          reference_number: referenceNumber,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        renderExtraChargesTable(data.charges, data.summary);
+        if (data.categories) syncChargeCategoriesUI(data.categories);
+        if (data.profile_snapshot) applyProfileSnapshot(data.profile_snapshot);
+        if (data.payment_row) prependReceiptRow(data.payment_row);
+        document.getElementById('addExtraChargeForm')?.reset();
+        const admSel = document.getElementById('ecAdmissionSelect');
+        if (admSel && EC_ADMISSION_ID) admSel.value = EC_ADMISSION_ID;
+        toggleEcInitialPaymentFields();
+        closeAddExtraChargeModal();
+        showExtraChargesAlert(data.message || 'Extra charge added.', 'success');
+      } else {
+        showAddExtraChargeModalAlert(data.error || 'Could not add extra charge.');
+      }
+    } catch (err) {
+      showAddExtraChargeModalAlert('Network error while adding extra charge.');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openEditExtraChargeModal(chargeId) {
+    const row = document.querySelector(`tr[data-charge-id="${chargeId}"]`);
+    const modal = document.getElementById('editExtraChargeModal');
+    if (!row || !modal) return;
+    document.getElementById('ecEditChargeId').value = chargeId;
+    document.getElementById('ecEditCategorySelect').value = row.getAttribute('data-category-id') || '';
+    const admSel = document.getElementById('ecEditAdmissionSelect');
+    if (admSel) {
+      admSel.value = row.getAttribute('data-admission-id') || 'UNASSIGNED';
+      const hasRcpt = row.getAttribute('data-has-receipt') === 'true';
+      admSel.disabled = hasRcpt;
+    }
+    document.getElementById('ecEditTitleInput').value = row.getAttribute('data-title') || '';
+    const amtInput = document.getElementById('ecEditAmountInput');
+    const paidNum = Number(row.getAttribute('data-paid') || 0);
+    amtInput.value = row.getAttribute('data-amount') || '';
+    amtInput.min = paidNum > 0 ? String(paidNum) : '1';
+    document.getElementById('ecEditPaidHint').textContent = paidNum > 0 ? `Already collected: ${_ecFmtInr(paidNum)}` : 'No payments recorded yet';
+    document.getElementById('ecEditNotesInput').value = row.getAttribute('data-notes') || '';
+    const errBox = document.getElementById('ecEditModalAlert');
+    if (errBox) errBox.classList.add('hidden');
+    modal.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+  }
+
+  function closeEditExtraChargeModal() {
+    const modal = document.getElementById('editExtraChargeModal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  async function handleSaveEditExtraCharge(event) {
+    event.preventDefault();
+    const chargeId = document.getElementById('ecEditChargeId').value;
+    const categoryId = document.getElementById('ecEditCategorySelect').value;
+    const admSel = document.getElementById('ecEditAdmissionSelect');
+    const title = document.getElementById('ecEditTitleInput').value.trim();
+    const amount = document.getElementById('ecEditAmountInput').value;
+    const notes = document.getElementById('ecEditNotesInput').value.trim();
+    const payload = {
+      action: 'edit',
+      charge_id: chargeId,
+      category_id: categoryId,
+      title,
+      amount,
+      notes,
+      active_admission_id: EC_ADMISSION_ID,
+    };
+    if (admSel && !admSel.disabled) {
+      payload.admission_id = admSel.value === 'UNASSIGNED' ? '' : admSel.value;
+    }
+    const btn = document.getElementById('ecEditSubmitBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch(EC_CHARGES_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _ecCsrfToken() },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (data.success) {
+        renderExtraChargesTable(data.charges, data.summary);
+        if (data.categories) syncChargeCategoriesUI(data.categories);
+        if (data.profile_snapshot) applyProfileSnapshot(data.profile_snapshot);
+        closeEditExtraChargeModal();
+        showExtraChargesAlert(data.message || 'Extra charge updated.', 'success');
+      } else {
+        const errBox = document.getElementById('ecEditModalAlert');
+        if (errBox) {
+          errBox.textContent = data.error || 'Could not update extra charge.';
+          errBox.classList.remove('hidden');
+        }
+      }
+    } catch (err) {
+      const errBox = document.getElementById('ecEditModalAlert');
+      if (errBox) {
+        errBox.textContent = 'Network error while updating extra charge.';
+        errBox.classList.remove('hidden');
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function markExtraChargePaid(chargeId) {
+    try {
+      const res = await fetch(EC_CHARGES_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _ecCsrfToken() },
+        body: JSON.stringify({ action: 'mark_paid', charge_id: chargeId, payment_mode: 'CASH', active_admission_id: EC_ADMISSION_ID }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        renderExtraChargesTable(data.charges, data.summary);
+        if (data.profile_snapshot) applyProfileSnapshot(data.profile_snapshot);
+        if (data.payment_row) prependReceiptRow(data.payment_row);
+        showExtraChargesAlert(data.message || 'Payment recorded.', 'success');
+      } else {
+        showExtraChargesAlert(data.error || 'Failed to record payment.', 'error');
+      }
+    } catch (err) {
+      showExtraChargesAlert('Network error while updating payment.', 'error');
+    }
+  }
+
+  function _parseEcReceiptsFromRow(row) {
+    if (!row) return [];
+    const raw = row.getAttribute('data-receipt-list') || '';
+    if (!raw) return [];
+    return raw.split('||').filter(Boolean).map(chunk => {
+      const [id, receipt_number, amount] = chunk.split('::');
+      return { id, receipt_number, amount };
+    });
+  }
+
+  function openEcGuardModal(chargeLabel, message, receipts) {
+    const modal = document.getElementById('ecFinancialGuardModal');
+    if (!modal) {
+      alert(message);
+      return;
+    }
+    const itemEl = document.getElementById('ecGuardChargeLabel');
+    const msgEl = document.getElementById('ecGuardMessage');
+    const recWrap = document.getElementById('ecGuardReceiptsWrap');
+    const recListEl = document.getElementById('ecGuardReceiptsList');
+    if (itemEl) itemEl.textContent = chargeLabel || 'Selected Extra Charge';
+    if (msgEl) {
+      msgEl.textContent = message || 'Financial Protection Guard: Cannot delete an extra charge with active payment receipts. Refund/void the receipt(s) first.';
+    }
+    if (recWrap && recListEl) {
+      if (receipts && receipts.length > 0) {
+        recListEl.innerHTML = receipts.map(r => `
+          <button
+            type="button"
+            onclick="closeEcGuardModal(); openReceiptModal('${_ecEsc(r.id)}');"
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono font-bold border cursor-pointer transition-colors"
+            style="background-color: #ffffff; border-color: #cbd5e1; color: #1d4ed8;"
+            title="Open Receipt #${_ecEsc(r.receipt_number)} to inspect or void"
+          >
+            <i data-lucide="receipt" class="w-3.5 h-3.5"></i>
+            <span>#${_ecEsc(r.receipt_number)}${r.amount ? ' (' + _ecFmtInr(r.amount) + ')' : ''}</span>
+          </button>
+        `).join('');
+        recWrap.classList.remove('hidden');
+      } else {
+        recListEl.innerHTML = '';
+        recWrap.classList.add('hidden');
+      }
+    }
+    modal.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+  }
+
+  function closeEcGuardModal() {
+    const modal = document.getElementById('ecFinancialGuardModal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  async function deleteExtraCharge(chargeId) {
+    const row = document.querySelector(`tr[data-charge-id="${chargeId}"]`);
+    const chargeLabel = row ? (row.getAttribute('data-charge-label') || 'Extra Charge') : 'Extra Charge';
+    const rowReceipts = _parseEcReceiptsFromRow(row);
+    if (row && row.getAttribute('data-has-receipt') === 'true') {
+      openEcGuardModal(
+        chargeLabel,
+        'Financial Protection Guard: Cannot delete an extra charge with active payment receipts. Refund/void the receipt(s) first.',
+        rowReceipts
+      );
+      return;
+    }
+    if (!confirm('Remove this extra charge record?')) return;
+    try {
+      const res = await fetch(EC_CHARGES_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _ecCsrfToken() },
+        body: JSON.stringify({ action: 'delete', charge_id: chargeId, active_admission_id: EC_ADMISSION_ID }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        renderExtraChargesTable(data.charges, data.summary);
+        if (data.categories) syncChargeCategoriesUI(data.categories);
+        if (data.profile_snapshot) applyProfileSnapshot(data.profile_snapshot);
+        showExtraChargesAlert(data.message || 'Extra charge removed.', 'success');
+      } else if (data.protected) {
+        openEcGuardModal(chargeLabel, data.error, rowReceipts);
+      } else {
+        showExtraChargesAlert(data.error || 'Failed to delete extra charge.', 'error');
+      }
+    } catch (err) {
+      showExtraChargesAlert('Network error while deleting extra charge.', 'error');
+    }
+  }
+
+  // --- Manage Charge Categories Modal JS (Zero Page Refresh) ---
+  function openManageChargeCategoriesModal() {
+    const modal = document.getElementById('manageChargeCategoriesModal');
+    if (!modal) return;
+    hideChargeCatModalAlert();
+    modal.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+    const inp = document.getElementById('ecModalNewCategoryInput');
+    if (inp) setTimeout(() => inp.focus(), 60);
+  }
+
+  function closeManageChargeCategoriesModal() {
+    const modal = document.getElementById('manageChargeCategoriesModal');
+    if (modal) modal.classList.add('hidden');
+    activeChargeCatEditState = null;
+  }
+
+  function showChargeCatModalAlert(msg, type) {
+    const box = document.getElementById('ecCatModalAlert');
+    if (!box) return;
+    if (type === 'success') {
+      box.className = 'rounded-xl text-xs font-semibold bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 flex items-center gap-2';
+      box.innerHTML = `<i data-lucide="check-circle-2" class="w-4 h-4 flex-shrink-0"></i><span>${_ecEsc(msg)}</span>`;
+    } else if (type === 'warning') {
+      box.className = 'rounded-xl text-xs font-semibold bg-amber-500/10 border border-amber-500/30 text-amber-800 flex items-center gap-2';
+      box.innerHTML = `<i data-lucide="shield-alert" class="w-4 h-4 flex-shrink-0"></i><span>${_ecEsc(msg)}</span>`;
+    } else {
+      box.className = 'rounded-xl text-xs font-semibold bg-rose-500/10 border border-rose-500/30 text-rose-700 flex items-center gap-2';
+      box.innerHTML = `<i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0"></i><span>${_ecEsc(msg)}</span>`;
+    }
+    box.classList.remove('hidden');
+    if (window.lucide) lucide.createIcons();
+  }
+
+  function hideChargeCatModalAlert() {
+    const box = document.getElementById('ecCatModalAlert');
+    if (box) box.classList.add('hidden');
+  }
+
+  function syncChargeCategoriesUI(categories, newlyCreatedId) {
+    ['ecCategorySelect', 'ecEditCategorySelect'].forEach(selId => {
+      const select = document.getElementById(selId);
+      if (!select) return;
+      const prevVal = select.value;
+      select.innerHTML = '<option value="">-- Select Category --</option>' +
+        categories.map(c => `<option value="${_ecEsc(c.id)}">${_ecEsc(c.name)}</option>`).join('');
+      if (newlyCreatedId && selId === 'ecCategorySelect') {
+        select.value = newlyCreatedId;
+      } else if (prevVal && categories.some(c => String(c.id) === String(prevVal))) {
+        select.value = prevVal;
+      }
+    });
+
+    const badge = document.getElementById('ecCatTotalCountBadge');
+    if (badge) badge.textContent = categories.length;
+
+    const tbody = document.getElementById('manageChargeCategoriesTableBody');
+    if (!tbody) return;
+    if (categories.length === 0) {
+      tbody.innerHTML = '<tr id="ecCatEmptyRow"><td colspan="4" class="py-8 text-center text-xs text-muted-foreground">No charge categories yet. Create your first category above.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = categories.map((c, idx) => {
+      const isNewBadge = newlyCreatedId && String(c.id) === String(newlyCreatedId)
+        ? '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 border border-emerald-500/30">New</span>'
+        : '';
+      const totalBadge = c.charge_count > 0
+        ? `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono font-medium bg-muted text-muted-foreground border border-border/60">${_ecFmtInr(c.charge_total)}</span>`
+        : '';
+      const countCell = c.charge_count > 0
+        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-blue-500/10 text-blue-700 border border-blue-500/20"><i data-lucide="file-text" class="w-3.5 h-3.5"></i><span>${c.charge_count} charge${c.charge_count === 1 ? '' : 's'}</span></span>`
+        : `<span class="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-medium text-muted-foreground bg-muted/60 border border-border/60">0 charges (Unused)</span>`;
+      const deleteBtn = c.charge_count > 0
+        ? `<button type="button" onclick="showChargeCatProtectedWarning('${_ecEsc(c.name)}', ${c.charge_count}, '${_ecEsc(c.id)}')" class="h-8 px-3 text-xs font-semibold rounded-lg border border-border bg-muted/40 text-muted-foreground/70 hover:text-amber-600 hover:border-amber-500/30 hover:bg-amber-500/10 transition-colors inline-flex items-center gap-1.5 cursor-pointer"><i data-lucide="shield-alert" class="w-3.5 h-3.5 text-amber-500"></i><span>Protected</span></button>`
+        : `<button type="button" onclick="deleteChargeCategory('${_ecEsc(c.id)}', '${_ecEsc(c.name)}')" class="h-8 px-3 text-xs font-semibold rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 transition-colors inline-flex items-center gap-1.5 cursor-pointer"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i><span>Delete</span></button>`;
+      return `
+        <tr id="ec-cat-row-${_ecEsc(c.id)}" data-id="${_ecEsc(c.id)}" data-name="${_ecEsc(c.name)}" data-count="${c.charge_count}" data-total="${c.charge_total || 0}" class="hover:bg-muted/30 transition-colors">
+          <td class="py-3 px-3.5 text-center font-mono text-muted-foreground text-[11px] ec-cat-row-index">${idx + 1}</td>
+          <td class="py-3 px-4" id="ec-cat-name-cell-${_ecEsc(c.id)}">
+            <div class="flex items-center gap-2.5"><span class="font-semibold text-foreground text-xs ec-cat-display-name">${_ecEsc(c.name)}</span>${isNewBadge}${totalBadge}</div>
+          </td>
+          <td class="py-3 px-4 text-center" id="ec-cat-count-cell-${_ecEsc(c.id)}">${countCell}</td>
+          <td class="py-3 px-4 text-right" id="ec-cat-actions-cell-${_ecEsc(c.id)}">
+            <div class="flex items-center justify-end gap-1.5">
+              <button type="button" onclick="startEditChargeCategory('${_ecEsc(c.id)}')" class="h-8 px-3 text-xs font-semibold rounded-lg border border-input bg-card hover:bg-accent text-foreground transition-colors inline-flex items-center gap-1.5 cursor-pointer shadow-2xs"><i data-lucide="edit-3" class="w-3.5 h-3.5 text-primary"></i><span>Edit</span></button>
+              ${deleteBtn}
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+    if (window.lucide) lucide.createIcons();
+    const searchVal = document.getElementById('ecCatSearchFilterInput')?.value || '';
+    if (searchVal) filterChargeCategoriesTable(searchVal);
+  }
+
+  async function handleAddChargeCategory(event) {
+    event.preventDefault();
+    const inp = document.getElementById('ecModalNewCategoryInput');
+    const btn = document.getElementById('ecModalAddCategoryBtn');
+    const name = inp ? inp.value.trim() : '';
+    if (!name) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch(EC_CATS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _ecCsrfToken() },
+        body: JSON.stringify({ action: 'add', name }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (inp) inp.value = '';
+        syncChargeCategoriesUI(data.categories || [], data.category?.id);
+        showChargeCatModalAlert(data.message || `Category '${name}' created successfully.`, 'success');
+      } else {
+        showChargeCatModalAlert(data.error || 'Could not create category.', 'error');
+      }
+    } catch (err) {
+      showChargeCatModalAlert('Network error while adding category.', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function startEditChargeCategory(catId) {
+    if (activeChargeCatEditState && activeChargeCatEditState.id !== catId) {
+      cancelEditChargeCategory(activeChargeCatEditState.id);
+    }
+    const row = document.getElementById('ec-cat-row-' + catId);
+    if (!row) return;
+    const origName = row.getAttribute('data-name') || '';
+    activeChargeCatEditState = { id: catId, origName };
+    const nameCell = document.getElementById('ec-cat-name-cell-' + catId);
+    const actionsCell = document.getElementById('ec-cat-actions-cell-' + catId);
+    if (nameCell) {
+      nameCell.innerHTML = `<input type="text" id="ec-cat-edit-input-${_ecEsc(catId)}" value="${_ecEsc(origName)}" onkeydown="if(event.key==='Enter'){event.preventDefault();saveEditChargeCategory('${_ecEsc(catId)}');}else if(event.key==='Escape'){event.preventDefault();cancelEditChargeCategory('${_ecEsc(catId)}');}" class="w-full h-8 px-2.5 text-xs rounded-lg border border-primary bg-background focus:outline-none font-semibold" />`;
+    }
+    if (actionsCell) {
+      actionsCell.innerHTML = `
+        <div class="flex items-center justify-end gap-1.5">
+          <button type="button" onclick="saveEditChargeCategory('${_ecEsc(catId)}')" class="h-8 px-3 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer">Save</button>
+          <button type="button" onclick="cancelEditChargeCategory('${_ecEsc(catId)}')" class="h-8 px-2.5 text-xs font-semibold rounded-lg border border-input bg-background hover:bg-muted cursor-pointer">Cancel</button>
+        </div>
+      `;
+    }
+    const editInp = document.getElementById('ec-cat-edit-input-' + catId);
+    if (editInp) { editInp.focus(); editInp.select(); }
+  }
+
+  async function saveEditChargeCategory(catId) {
+    const inp = document.getElementById('ec-cat-edit-input-' + catId);
+    const newName = inp ? inp.value.trim() : '';
+    if (!newName) {
+      showChargeCatModalAlert('Category name cannot be empty.', 'error');
+      return;
+    }
+    try {
+      const res = await fetch(EC_CATS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _ecCsrfToken() },
+        body: JSON.stringify({ action: 'edit', id: catId, name: newName }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        activeChargeCatEditState = null;
+        syncChargeCategoriesUI(data.categories || []);
+        showChargeCatModalAlert(data.message || 'Category renamed successfully.', 'success');
+      } else {
+        showChargeCatModalAlert(data.error || 'Could not rename category.', 'error');
+      }
+    } catch (err) {
+      showChargeCatModalAlert('Network error while renaming category.', 'error');
+    }
+  }
+
+  function cancelEditChargeCategory(catId) {
+    activeChargeCatEditState = null;
+    fetch(EC_CATS_URL)
+      .then(r => r.json())
+      .then(d => { if (d.success && d.categories) syncChargeCategoriesUI(d.categories); });
+  }
+
+  async function deleteChargeCategory(catId, catName) {
+    if (!confirm(`Delete unused category "${catName}"?`)) return;
+    try {
+      const res = await fetch(EC_CATS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': _ecCsrfToken() },
+        body: JSON.stringify({ action: 'delete', id: catId }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        syncChargeCategoriesUI(data.categories || []);
+        showChargeCatModalAlert(data.message || 'Category deleted.', 'success');
+      } else {
+        showChargeCatModalAlert(data.error || 'Could not delete category.', data.protected ? 'warning' : 'error');
+      }
+    } catch (err) {
+      showChargeCatModalAlert('Network error while deleting category.', 'error');
+    }
+  }
+
+  function showChargeCatProtectedWarning(name, count) {
+    showChargeCatModalAlert(`Category '${name}' has ${count} recorded charge(s) and is protected from deletion to maintain accounting integrity.`, 'warning');
+  }
+
+  function filterChargeCategoriesTable(query) {
+    const q = (query || '').trim().toLowerCase();
+    const rows = document.querySelectorAll('#manageChargeCategoriesTableBody tr[id^="ec-cat-row-"]');
+    rows.forEach(r => {
+      const name = (r.getAttribute('data-name') || '').toLowerCase();
+      r.style.display = (!q || name.includes(q)) ? '' : 'none';
+    });
+  }
 </script>
 
 </div> <!-- End .space-y-6 container from line 25 -->
@@ -2022,4 +3133,453 @@
 <div id="promoteStudentModalContainer"></div>
 <div id="collectFeeModalContainer"></div>
 <div id="feeReceiptModalContainer"></div>
+
+<!-- Add Extra Charge Popup Dialog Modal -->
+<style>
+  #addExtraChargeModal {
+    padding: 1.25rem;
+    z-index: 9000;
+    background-color: rgba(0, 0, 0, 0.65);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+  }
+  #ecAddModalDialog {
+    width: 100%;
+    max-width: 660px;
+    max-height: 90vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #ecAddModalHeader {
+    padding: 1.125rem 1.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-shrink: 0;
+  }
+  #ecAddModalCloseBtn {
+    width: 2rem;
+    height: 2rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  #addExtraChargeForm {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+  #ecAddModalBody {
+    padding: 1.25rem 1.5rem;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+  #ecAddModalAlert {
+    padding: 0.75rem 1rem;
+    gap: 0.5rem;
+  }
+  #ecAddModalDialog .ec-add-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+  }
+  #ecAddModalDialog .ec-add-receipt-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+  @media (max-width: 640px) {
+    #ecAddModalDialog .ec-add-grid-2,
+    #ecAddModalDialog .ec-add-receipt-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  #ecAddModalDialog .ec-field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+  }
+  #ecAddModalDialog .ec-std-control {
+    width: 100%;
+    height: 40px;
+    padding: 0 0.75rem;
+    border-radius: calc(var(--radius, 0.5rem) - 2px);
+    border: 1px solid #cbd5e1;
+    border-color: hsl(var(--input));
+    background-color: #ffffff;
+    background-color: hsl(var(--background));
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: #0f172a;
+    color: hsl(var(--foreground));
+    box-sizing: border-box;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  #ecAddModalDialog .ec-std-control:hover {
+    border-color: #cbd5e1;
+  }
+  #ecAddModalDialog .ec-std-control:focus {
+    outline: none;
+    border-color: #2563eb;
+    border-color: hsl(var(--primary));
+    box-shadow: 0 0 0 3px hsl(var(--primary) / 0.14);
+  }
+  #ecAddModalDialog .ec-money-wrap {
+    display: flex;
+    align-items: stretch;
+    border-radius: calc(var(--radius, 0.5rem) - 2px);
+    border: 1px solid #cbd5e1;
+    border-color: hsl(var(--input));
+    background-color: #ffffff;
+    background-color: hsl(var(--background));
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+    overflow: hidden;
+    height: 40px;
+    box-sizing: border-box;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  #ecAddModalDialog .ec-money-wrap:hover {
+    border-color: #cbd5e1;
+  }
+  #ecAddModalDialog .ec-money-wrap:focus-within {
+    border-color: #2563eb;
+    border-color: hsl(var(--primary));
+    box-shadow: 0 0 0 3px hsl(var(--primary) / 0.14);
+  }
+  #ecAddModalDialog .ec-money-prefix {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 0.75rem;
+    font-size: 0.875rem;
+    font-weight: 700;
+    background-color: #f1f5f9;
+    color: #334155;
+    border-right: 1px solid #cbd5e1;
+    border-right-color: hsl(var(--input));
+    user-select: none;
+    flex-shrink: 0;
+  }
+  #ecAddModalDialog .ec-money-input {
+    width: 100%;
+    min-width: 0;
+    height: 100%;
+    border: 0;
+    outline: none;
+    background: transparent;
+    padding: 0 0.75rem;
+    font-size: 0.875rem;
+    font-weight: 700;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: #0f172a;
+    color: hsl(var(--foreground));
+  }
+  #ecAddModalDialog input:-webkit-autofill,
+  #ecAddModalDialog input:-webkit-autofill:hover,
+  #ecAddModalDialog input:-webkit-autofill:focus {
+    -webkit-box-shadow: 0 0 0 1000px #ffffff inset;
+    -webkit-box-shadow: 0 0 0 1000px hsl(var(--background)) inset;
+    -webkit-text-fill-color: hsl(var(--foreground));
+    transition: background-color 5000s ease-in-out 0s;
+  }
+  #ecInitialPaymentFields {
+    padding: 0.875rem 1rem;
+    border-radius: 0.75rem;
+    background-color: #ecfdf5;
+    border: 1px solid #a7f3d0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+  #ecInitialPaymentFields.hidden {
+    display: none !important;
+  }
+  #ecInitialPaymentFields .ec-rcpt-control {
+    width: 100%;
+    height: 36px;
+    padding: 0 0.625rem;
+    border-radius: calc(var(--radius, 0.5rem) - 2px);
+    border: 1px solid #6ee7b7;
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.04);
+    font-size: 0.75rem;
+    color: #0f172a;
+    box-sizing: border-box;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  #ecInitialPaymentFields .ec-rcpt-control:focus {
+    outline: none;
+    border-color: #059669;
+    box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.14);
+  }
+  #ecAddModalFooter {
+    padding: 1rem 1.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  #ecAddCancelBtn,
+  #ecSubmitAddBtn {
+    height: 38px;
+    padding: 0 1.125rem;
+  }
+</style>
+
+<div id="addExtraChargeModal" class="hidden fixed inset-0 flex items-center justify-center p-4" onclick="if(event.target===this) closeAddExtraChargeModal();">
+  <div id="ecAddModalDialog" class="bg-background text-foreground border border-border rounded-2xl shadow-2xl animate-in fade-in zoom-in-95 duration-150" onclick="event.stopPropagation()">
+    <div id="ecAddModalHeader" class="bg-muted/30 border-b">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center flex-shrink-0">
+          <i data-lucide="plus-circle" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <h3 class="text-base font-bold text-foreground">Add Extra Charge &amp; Add-on</h3>
+          <p class="text-xs text-muted-foreground mt-0.5">Record study materials, ID cards, lab fees, or exam charges without affecting tuition structure.</p>
+        </div>
+      </div>
+      <button type="button" id="ecAddModalCloseBtn" onclick="closeAddExtraChargeModal()" class="text-muted-foreground hover:text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors cursor-pointer" title="Close modal">
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <form id="addExtraChargeForm" data-no-loading="true" data-no-loader="true" onsubmit="handleAddExtraCharge(event)" class="no-loading no-loader">
+      <div id="ecAddModalBody">
+        <div id="ecAddModalAlert" class="hidden rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-700 text-xs font-semibold flex items-center">
+          <i data-lucide="alert-circle" class="w-4 h-4 flex-shrink-0"></i>
+          <span id="ecAddModalAlertText"></span>
+        </div>
+
+        <div class="ec-add-grid-2">
+          <div class="ec-field-group">
+            <div class="flex items-center justify-between gap-2">
+              <label for="ecCategorySelect" class="text-xs font-bold text-foreground">Charge Category *</label>
+              <button type="button" onclick="openManageChargeCategoriesModal()" class="text-[11px] font-bold text-primary hover:underline cursor-pointer">+ Manage Categories</button>
+            </div>
+            <select id="ecCategorySelect" required class="ec-std-control">
+              <option value="">-- Select Category --</option>
+              {% for c in extra_charge_categories %}
+              <option value="{{ c.id }}">{{ c.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+
+          <div class="ec-field-group">
+            <label for="ecAdmissionSelect" class="text-xs font-bold text-foreground">Academic Session</label>
+            <select id="ecAdmissionSelect" class="ec-std-control">
+              {% for adm in all_admissions %}
+              <option value="{{ adm.id }}" {% if adm.is_selected %}selected{% endif %}>{{ adm.session.name }} ({{ adm.standard }})</option>
+              {% empty %}
+              <option value="UNASSIGNED">General Account</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div class="ec-field-group">
+          <label for="ecTitleInput" class="text-xs font-bold text-foreground">Description / Item</label>
+          <input type="text" id="ecTitleInput" maxlength="200" autocomplete="off" placeholder="e.g. Physics Module Set, ID Card, Lab Kit" class="ec-std-control" />
+        </div>
+
+        <div class="ec-add-grid-2">
+          <div class="ec-field-group">
+            <label for="ecAmountInput" class="text-xs font-bold text-foreground">Charge Amount (₹) *</label>
+            <div class="ec-money-wrap">
+              <span class="ec-money-prefix">₹</span>
+              <input type="number" id="ecAmountInput" min="1" step="0.01" required autocomplete="off" placeholder="500" oninput="toggleEcInitialPaymentFields()" onchange="toggleEcInitialPaymentFields()" class="ec-money-input" />
+            </div>
+          </div>
+
+          <div class="ec-field-group">
+            <div class="flex items-center justify-between gap-2">
+              <label for="ecPaidNowInput" class="text-xs font-bold text-foreground">Paid Now (₹)</label>
+              <button type="button" onclick="setEcPaidNowFull()" class="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer">Pay Full Amount</button>
+            </div>
+            <div class="ec-money-wrap">
+              <span class="ec-money-prefix">₹</span>
+              <input type="number" id="ecPaidNowInput" min="0" step="0.01" value="0" autocomplete="off" oninput="toggleEcInitialPaymentFields()" onchange="toggleEcInitialPaymentFields()" class="ec-money-input" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Official Receipt Fields when Paid Now > 0 -->
+        <div id="ecInitialPaymentFields" class="hidden">
+          <div class="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800">
+            <i data-lucide="receipt" class="w-3.5 h-3.5 flex-shrink-0 text-emerald-600"></i>
+            <span>An official Payment Receipt will be generated for the Paid Now amount.</span>
+          </div>
+          <div class="ec-add-receipt-grid">
+            <div class="ec-field-group">
+              <label for="ecPaymentModeSelect" class="text-[11px] font-bold text-emerald-900">Payment Mode</label>
+              <select id="ecPaymentModeSelect" class="ec-rcpt-control font-semibold">
+                <option value="CASH">Cash</option>
+                <option value="UPI">UPI</option>
+                <option value="BANK_TRANSFER">Bank Transfer</option>
+                <option value="CHEQUE">Cheque</option>
+                <option value="CARD">Card</option>
+              </select>
+            </div>
+            <div class="ec-field-group">
+              <label for="ecPaymentDateInput" class="text-[11px] font-bold text-emerald-900">Receipt Date</label>
+              <input type="date" id="ecPaymentDateInput" class="ec-rcpt-control font-mono" />
+            </div>
+            <div class="ec-field-group">
+              <label for="ecRefNoInput" class="text-[11px] font-bold text-emerald-900">Reference / UTR (Optional)</label>
+              <input type="text" id="ecRefNoInput" maxlength="100" placeholder="UTR / Cheque / Ref No." class="ec-rcpt-control" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="ecAddModalFooter" class="bg-muted/20 border-t">
+        <div class="flex items-center gap-2 text-[11px] font-mono text-muted-foreground">
+          <span>Charge: <strong id="ecAddPreviewAmount" class="text-foreground">₹0</strong></span>
+          <span class="text-border">|</span>
+          <span>Paid: <strong id="ecAddPreviewPaid" class="text-emerald-600">₹0</strong></span>
+          <span class="text-border">|</span>
+          <span>Pending: <strong id="ecAddPreviewDue" class="text-rose-600">₹0</strong></span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" id="ecAddCancelBtn" onclick="closeAddExtraChargeModal()" class="rounded-lg border border-input bg-background hover:bg-muted text-xs font-semibold cursor-pointer shadow-2xs transition-colors">
+            Cancel
+          </button>
+          <button type="submit" id="ecSubmitAddBtn" class="rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold cursor-pointer shadow-xs transition-colors flex items-center gap-1.5">
+            <i data-lucide="check" class="w-3.5 h-3.5"></i>
+            <span>Save Extra Charge</span>
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Edit Extra Charge Modal -->
+<div id="editExtraChargeModal" class="hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4" onclick="if(event.target===this) closeEditExtraChargeModal();">
+  <div class="bg-card text-card-foreground border border-border rounded-xl shadow-2xl w-full max-w-md overflow-hidden" onclick="event.stopPropagation()">
+    <div class="px-5 py-3.5 bg-[#28375C] text-white flex items-center justify-between">
+      <h3 class="text-sm font-bold flex items-center gap-2">
+        <i data-lucide="edit-3" class="w-4 h-4"></i>
+        <span>Edit Extra Charge &amp; Add-on</span>
+      </h3>
+      <button type="button" onclick="closeEditExtraChargeModal()" class="text-white/80 hover:text-white cursor-pointer text-lg leading-none">&times;</button>
+    </div>
+    <form onsubmit="handleSaveEditExtraCharge(event)" data-no-loading="true" class="no-loading p-5 space-y-3.5 text-xs">
+      <div id="ecEditModalAlert" class="hidden p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-700 font-semibold"></div>
+      <input type="hidden" id="ecEditChargeId" />
+      <div class="space-y-1">
+        <label class="font-bold text-foreground">Charge Category *</label>
+        <select id="ecEditCategorySelect" required class="w-full h-9 rounded-lg border border-input bg-background px-2.5">
+          <option value="">-- Select Category --</option>
+          {% for c in extra_charge_categories %}
+          <option value="{{ c.id }}">{{ c.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="space-y-1">
+        <label class="font-bold text-foreground">Academic Session</label>
+        <select id="ecEditAdmissionSelect" class="w-full h-9 rounded-lg border border-input bg-background px-2.5 disabled:opacity-60">
+          {% for adm in all_admissions %}
+          <option value="{{ adm.id }}">{{ adm.session.name }} ({{ adm.standard }})</option>
+          {% endfor %}
+          <option value="UNASSIGNED">General / Unassigned</option>
+        </select>
+      </div>
+      <div class="space-y-1">
+        <label class="font-bold text-foreground">Description / Item</label>
+        <input type="text" id="ecEditTitleInput" maxlength="200" class="w-full h-9 rounded-lg border border-input bg-background px-3" />
+      </div>
+      <div class="space-y-1">
+        <div class="flex items-center justify-between">
+          <label class="font-bold text-foreground">Total Amount (₹) *</label>
+          <span id="ecEditPaidHint" class="text-[11px] font-mono text-emerald-700 font-semibold"></span>
+        </div>
+        <input type="number" id="ecEditAmountInput" min="1" step="0.01" required class="w-full h-9 rounded-lg border border-input bg-background px-3 font-mono font-bold" />
+      </div>
+      <div class="space-y-1">
+        <label class="font-bold text-foreground">Notes (Optional)</label>
+        <textarea id="ecEditNotesInput" rows="2" class="w-full rounded-lg border border-input bg-background p-2.5"></textarea>
+      </div>
+      <div class="pt-2 flex items-center justify-end gap-2">
+        <button type="button" onclick="closeEditExtraChargeModal()" class="h-8 px-3 rounded-lg border border-input bg-background hover:bg-accent font-semibold cursor-pointer">Cancel</button>
+        <button type="submit" id="ecEditSubmitBtn" class="h-8 px-4 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground font-bold cursor-pointer">Save Changes</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Financial Protection Guard Dialog (Stays Open Until Explicitly Closed) -->
+<div id="ecFinancialGuardModal" class="hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4" style="z-index: 99999;">
+  <div class="bg-card text-card-foreground border rounded-2xl shadow-2xl w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150" style="max-width: 480px; border-color: #fda4af;">
+    <div class="px-5 py-3.5 flex items-center justify-between border-b" style="background-color: #fff1f2; border-color: #fecdd3;">
+      <div class="flex items-center gap-2.5">
+        <div class="w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0" style="background-color: #ffe4e6; color: #be123c; border: 1px solid #fda4af;">
+          <i data-lucide="shield-alert" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <h3 class="text-sm font-bold leading-tight" style="color: #881337;">Financial Protection Guard</h3>
+          <p class="text-[11px] font-medium" style="color: #be123c;">Action Blocked to Protect Accounting Integrity</p>
+        </div>
+      </div>
+      <button
+        type="button"
+        onclick="closeEcGuardModal()"
+        class="p-1.5 rounded-lg cursor-pointer transition-colors"
+        style="color: #9f1239;"
+        title="Close dialog"
+      >
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <div class="p-5 space-y-3.5 text-xs">
+      <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border" style="background-color: #f8fafc; border-color: #e2e8f0;">
+        <span class="text-muted-foreground font-semibold">Protected Charge Item:</span>
+        <strong id="ecGuardChargeLabel" class="text-foreground font-bold"></strong>
+      </div>
+
+      <div class="p-3.5 rounded-xl border leading-relaxed font-semibold" style="background-color: #fff1f2; border-color: #fecdd3; color: #9f1239;">
+        <p id="ecGuardMessage">
+          Financial Protection Guard: Cannot delete an extra charge with active payment receipts. Refund/void the receipt(s) first.
+        </p>
+      </div>
+
+      <div id="ecGuardReceiptsWrap" class="hidden space-y-1.5">
+        <div class="text-[11px] font-bold text-foreground flex items-center gap-1.5">
+          <i data-lucide="file-check" class="w-3.5 h-3.5 text-primary"></i>
+          <span>Active Receipt(s) Linked to This Charge (click to open &amp; refund):</span>
+        </div>
+        <div id="ecGuardReceiptsList" class="flex flex-wrap gap-1.5 p-2.5 rounded-lg border" style="background-color: #f8fafc; border-color: #e2e8f0;"></div>
+      </div>
+
+      <p class="text-[11px] text-muted-foreground">
+        To remove this charge cleanly, open the linked receipt(s) or refund them in Payment Receipts History, then click <strong>Delete</strong> again.
+      </p>
+    </div>
+
+    <div class="px-5 py-3 border-t flex items-center justify-end" style="background-color: #f8fafc; border-color: #e2e8f0;">
+      <button
+        type="button"
+        onclick="closeEcGuardModal()"
+        class="inline-flex items-center justify-center gap-1.5 rounded-lg text-xs font-bold text-white cursor-pointer px-5 transition-colors shadow-xs"
+        style="height: 36px; background-color: #28375C;"
+      >
+        <i data-lucide="check" class="w-3.5 h-3.5"></i>
+        <span>Close</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+{% include 'includes/manage_extra_charge_categories_modal.html' %}
 {% endblock %}

@@ -52,6 +52,22 @@
         </div>
         {% endif %}
       </div>
+      {% if result_summary.same_course_warning_count > 0 %}
+      <div class="p-3 bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 rounded-lg text-xs space-y-1">
+        <div class="flex items-center gap-1.5 font-bold">
+          <i data-lucide="alert-triangle" class="w-4 h-4 text-amber-600"></i>
+          <span>Same-Session / Same-Course Warning ({{ result_summary.same_course_warning_count }} student{{ result_summary.same_course_warning_count|pluralize }})</span>
+        </div>
+        <p class="text-[11px]">
+          The following student(s) were already enrolled in <strong>{{ result_summary.target_standard }}</strong> for session <strong>{{ result_summary.session_name }}</strong>; additional enrollments were created:
+        </p>
+        <ul class="list-disc list-inside text-[11px] max-h-32 overflow-y-auto">
+          {% for w in result_summary.same_course_warnings %}
+          <li>{{ w.name }} (New Roll: <code class="font-mono font-bold">{{ w.roll_number }}</code>)</li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
 
       <div class="flex justify-end gap-2 pt-2">
         <button
@@ -200,6 +216,7 @@
           <div
             class="batch-student-row p-2.5 flex items-center justify-between text-xs hover:bg-muted/30 transition-colors"
             data-enrolled-sessions="{{ s.enrolled_session_ids }}"
+            data-enrollments="{{ s.enrollments_json|escape }}"
           >
             <div class="min-w-0 pr-2">
               <span class="font-semibold text-foreground">{{ s.full_name }}</span>
@@ -254,39 +271,53 @@
 <script>
   function onBatchStandardChange(select) {
     const selectedOption = select.options[select.selectedIndex];
-    const fee = selectedOption.getAttribute('data-fee');
+    const fee = selectedOption ? selectedOption.getAttribute('data-fee') : null;
     const feeInput = document.getElementById('batchDefaultFeesInput');
     if (fee && feeInput) {
       feeInput.value = fee;
     }
+    updateBatchEligibility();
   }
 
   function updateBatchEligibility() {
     const sessionSelect = document.getElementById('batchTargetSessionSelect');
+    const stdSelect = document.getElementById('batchTargetStandardSelect');
     if (!sessionSelect) return;
     const selectedSessionId = sessionSelect.value;
+    const selectedStandard = stdSelect ? (stdSelect.value || '').trim().toLowerCase() : '';
+    const selectedStandardLabel = stdSelect ? (stdSelect.value || '').trim() : '';
     const selectedSessionLabel = sessionSelect.options[sessionSelect.selectedIndex]
       ? sessionSelect.options[sessionSelect.selectedIndex].text.trim()
       : 'selected session';
 
     const rows = document.querySelectorAll('.batch-student-row');
-    let eligibleCount = 0;
-    let alreadyEnrolledCount = 0;
+    let sameCourseCount = 0;
+    let otherCourseSameSessionCount = 0;
 
     rows.forEach((row) => {
-      const enrolledRaw = row.getAttribute('data-enrolled-sessions') || '';
-      const enrolledSet = enrolledRaw ? enrolledRaw.split(',').filter(Boolean) : [];
-      const isEnrolled = enrolledSet.includes(selectedSessionId);
+      let enrollments = [];
+      try {
+        enrollments = JSON.parse(row.getAttribute('data-enrollments') || '[]');
+      } catch (e) {
+        enrollments = [];
+      }
+      const inSession = enrollments.filter(e => String(e.session_id) === String(selectedSessionId));
+      const sameCourse = selectedStandard && inSession.some(e => (e.standard || '').trim().toLowerCase() === selectedStandard);
       const badge = row.querySelector('.batch-eligibility-badge');
 
-      if (isEnrolled) {
-        alreadyEnrolledCount++;
+      if (sameCourse) {
+        sameCourseCount++;
         if (badge) {
-          badge.textContent = 'Already Enrolled';
-          badge.className = 'batch-eligibility-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-500/10 text-rose-600 border border-rose-500/20';
+          badge.textContent = 'Same Course (Warning)';
+          badge.className = 'batch-eligibility-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-800 border border-amber-500/30';
+        }
+      } else if (inSession.length > 0) {
+        otherCourseSameSessionCount++;
+        if (badge) {
+          badge.textContent = 'Add Course';
+          badge.className = 'batch-eligibility-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-500/10 text-blue-700 border border-blue-500/20';
         }
       } else {
-        eligibleCount++;
         if (badge) {
           badge.textContent = 'Eligible';
           badge.className = 'batch-eligibility-badge inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/10 text-emerald-700 border border-emerald-500/20';
@@ -301,26 +332,24 @@
     const submitLabel = document.getElementById('batchPromoteSubmitLabel');
 
     if (warningBox && warningTitle && warningText) {
-      if (rows.length > 0 && eligibleCount === 0) {
-        warningBox.className = 'p-3 rounded-lg text-xs border bg-rose-500/10 border-rose-500/30 text-rose-800 dark:text-rose-300 flex items-start gap-2';
-        warningTitle.textContent = `All ${alreadyEnrolledCount} selected student(s) are already enrolled in ${selectedSessionLabel}.`;
-        warningText.innerHTML = 'Each student can only have one admission per academic session. Please select a newer Target Academic Session above, or create a new session in <a href="/sessions/" class="underline font-semibold">Academic Sessions</a> first.';
-      } else if (alreadyEnrolledCount > 0) {
+      if (sameCourseCount > 0) {
         warningBox.className = 'p-3 rounded-lg text-xs border bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300 flex items-start gap-2';
-        warningTitle.textContent = `${alreadyEnrolledCount} student(s) already enrolled in ${selectedSessionLabel} will be skipped.`;
-        warningText.textContent = `${eligibleCount} eligible student(s) will be promoted to ${selectedSessionLabel}.`;
+        warningTitle.textContent = `Warning: ${sameCourseCount} student(s) are already enrolled in "${selectedStandardLabel}" for ${selectedSessionLabel}!`;
+        warningText.textContent = 'You can still proceed to promote them (an additional enrollment & roll number will be created), or choose a different course/session above.';
+      } else if (otherCourseSameSessionCount > 0) {
+        warningBox.className = 'p-3 rounded-lg text-xs border bg-blue-500/10 border-blue-500/30 text-blue-800 dark:text-blue-300 flex items-start gap-2';
+        warningTitle.textContent = `Multi-Course Enrollment in ${selectedSessionLabel}`;
+        warningText.textContent = `${otherCourseSameSessionCount} student(s) already have another course in ${selectedSessionLabel} and will be enrolled in "${selectedStandardLabel}" as an additional course.`;
       } else {
         warningBox.className = 'hidden p-3 rounded-lg text-xs border flex items-start gap-2';
       }
     }
 
     if (submitBtn) {
-      submitBtn.disabled = eligibleCount === 0;
+      submitBtn.disabled = rows.length === 0;
     }
     if (submitLabel) {
-      submitLabel.textContent = eligibleCount > 0
-        ? `Promote ${eligibleCount} Eligible Student${eligibleCount === 1 ? '' : 's'}`
-        : 'No Eligible Students for Selected Session';
+      submitLabel.textContent = `Promote ${rows.length} Student${rows.length === 1 ? '' : 's'}`;
     }
   }
 

@@ -1,0 +1,302 @@
+{# Manage Extra Charge Categories Modal — matches Manage Expense Categories UI & UX #}
+<style>
+  #manageChargeCategoriesModal {
+    padding: 1.25rem;
+    z-index: 9500;
+  }
+  #ecCatModalDialog {
+    width: 100%;
+    max-width: 720px;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #ecCatModalHeader {
+    padding: 1.125rem 1.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-shrink: 0;
+  }
+  #ecCatModalCloseBtn {
+    width: 2rem;
+    height: 2rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  #ecCatModalAlert {
+    margin: 1rem 1.5rem 0 1.5rem;
+    padding: 0.75rem 1rem;
+    gap: 0.625rem;
+  }
+  #ecCatModalCreateSection {
+    padding: 1.25rem 1.5rem;
+    flex-shrink: 0;
+  }
+  #ecCatModalCreateSection label {
+    display: block;
+    margin-bottom: 0.625rem;
+  }
+  #addNewChargeCategoryForm {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+  }
+  #ecModalNewCategoryInput {
+    height: 40px;
+    padding: 0.5rem 0.875rem 0.5rem 2.375rem;
+  }
+  #ecModalAddCategoryBtn {
+    height: 40px;
+    padding: 0 1.125rem;
+  }
+  #ecCatModalBody {
+    padding: 1.25rem 1.5rem 1.375rem 1.5rem;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  #ecCatModalToolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.875rem;
+  }
+  #ecCatSearchFilterInput {
+    height: 36px;
+    padding: 0.375rem 0.875rem 0.375rem 2.25rem;
+  }
+  #ecCatModalDialog .ec-cat-field-icon {
+    position: absolute;
+    left: 0.75rem;
+    top: 50%;
+    transform: translateY(-50%);
+    pointer-events: none;
+  }
+  #ecCatModalDialog table th {
+    padding: 0.75rem 1rem;
+  }
+  #ecCatModalDialog table th:first-child,
+  #ecCatModalDialog table td:first-child {
+    padding-left: 0.875rem;
+    padding-right: 0.875rem;
+  }
+  #ecCatModalDialog table td {
+    padding: 0.875rem 1rem;
+    vertical-align: middle;
+  }
+  #manageChargeCategoriesTableBody tr + tr {
+    border-top: 1px solid #e2e8f0;
+    border-top-color: hsl(var(--border));
+  }
+  #ecCatModalDialog input[id^="ec-cat-edit-input-"] {
+    height: 34px;
+    padding: 0 0.75rem;
+  }
+  #ecCatModalFooter {
+    padding: 1rem 1.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-shrink: 0;
+  }
+  #ecCatModalDoneBtn {
+    height: 36px;
+    padding: 0 1.25rem;
+  }
+</style>
+
+<div
+  id="manageChargeCategoriesModal"
+  class="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-center justify-center p-4 hidden"
+  style="background-color: rgba(0, 0, 0, 0.65); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);"
+  onclick="if(event.target === this) closeManageChargeCategoriesModal();"
+>
+  <div id="ecCatModalDialog" class="bg-background border rounded-2xl shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+    <!-- Modal Header -->
+    <div id="ecCatModalHeader" class="bg-muted/30 border-b">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center flex-shrink-0">
+          <i data-lucide="tags" class="w-5 h-5"></i>
+        </div>
+        <div>
+          <h3 class="text-base font-bold text-foreground">Manage Charge Categories</h3>
+          <p class="text-xs text-muted-foreground mt-0.5">Add new categories, inline-edit existing names, or view charge usage.</p>
+        </div>
+      </div>
+      <button
+        type="button"
+        id="ecCatModalCloseBtn"
+        onclick="closeManageChargeCategoriesModal()"
+        class="text-muted-foreground hover:text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors cursor-pointer flex-shrink-0"
+        title="Close modal"
+      >
+        <i data-lucide="x" class="w-5 h-5"></i>
+      </button>
+    </div>
+
+    <!-- Alert / Toast Message Banner in Modal -->
+    <div id="ecCatModalAlert" class="rounded-xl text-xs font-semibold hidden"></div>
+
+    <!-- Quick Add Category Form -->
+    <div id="ecCatModalCreateSection" class="border-b bg-card">
+      <label for="ecModalNewCategoryInput" class="block text-xs font-bold text-foreground">Create New Category</label>
+      <form id="addNewChargeCategoryForm" data-no-loading="true" data-no-loader="true" onsubmit="handleAddChargeCategory(event)" class="no-loading no-loader flex items-center gap-2.5">
+        <div class="relative flex-1 flex items-center">
+          <i data-lucide="tag" class="ec-cat-field-icon w-4 h-4 text-muted-foreground"></i>
+          <input
+            type="text"
+            id="ecModalNewCategoryInput"
+            placeholder="Type new category name (e.g. Study Material, ID Card, Lab Fee, Exam Form)..."
+            required
+            autocomplete="off"
+            class="w-full h-10 text-xs rounded-lg border border-input bg-background focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary shadow-xs font-medium"
+          />
+        </div>
+        <button
+          type="submit"
+          id="ecModalAddCategoryBtn"
+          class="h-10 px-4 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer flex-shrink-0"
+        >
+          <i data-lucide="plus" class="w-4 h-4"></i>
+          <span>Add Category</span>
+        </button>
+      </form>
+    </div>
+
+    <!-- Search / Filter & Categories List Table (Scrollable) -->
+    <div id="ecCatModalBody">
+      <div id="ecCatModalToolbar">
+        <div class="flex items-center gap-2">
+          <span class="text-xs font-bold text-foreground uppercase tracking-wider">Existing Categories</span>
+          <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-muted text-muted-foreground font-mono" id="ecCatTotalCountBadge">
+            {{ extra_charge_categories|length }}
+          </span>
+        </div>
+        <div class="relative flex items-center" style="width: 16rem; max-width: 100%;">
+          <i data-lucide="search" class="ec-cat-field-icon w-3.5 h-3.5 text-muted-foreground"></i>
+          <input
+            type="text"
+            id="ecCatSearchFilterInput"
+            oninput="filterChargeCategoriesTable(this.value)"
+            placeholder="Search categories..."
+            class="w-full text-xs rounded-lg border border-input bg-background focus:outline-none focus:ring-1 focus:ring-primary shadow-2xs"
+          />
+        </div>
+      </div>
+
+      <!-- Categories Table -->
+      <div class="border border-border rounded-xl overflow-hidden shadow-2xs bg-card">
+        <table class="w-full text-xs text-left">
+          <thead class="bg-muted/60 text-muted-foreground uppercase text-[10px] tracking-wider font-semibold border-b">
+            <tr>
+              <th class="py-3 px-3.5 w-12 text-center">#</th>
+              <th class="py-3 px-4 text-left">Category Name</th>
+              <th class="py-3 px-4 text-center">Recorded Charges</th>
+              <th class="py-3 px-4 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="manageChargeCategoriesTableBody" class="divide-y divide-border">
+            {% for c in extra_charge_categories %}
+            <tr
+              id="ec-cat-row-{{ c.id }}"
+              data-id="{{ c.id }}"
+              data-name="{{ c.name }}"
+              data-count="{{ c.charge_count }}"
+              data-total="{{ c.charge_total|default:0 }}"
+              class="hover:bg-muted/30 transition-colors"
+            >
+              <td class="py-3 px-3.5 text-center font-mono text-muted-foreground text-[11px] ec-cat-row-index">{{ forloop.counter }}</td>
+              <td class="py-3 px-4" id="ec-cat-name-cell-{{ c.id }}">
+                <div class="flex items-center gap-2.5">
+                  <span class="font-semibold text-foreground text-xs ec-cat-display-name">{{ c.name }}</span>
+                  {% if c.charge_count > 0 %}
+                  <span class="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-mono font-medium bg-muted text-muted-foreground border border-border/60">
+                    ₹{{ c.charge_total|default:0|floatformat:0 }}
+                  </span>
+                  {% endif %}
+                </div>
+              </td>
+              <td class="py-3 px-4 text-center" id="ec-cat-count-cell-{{ c.id }}">
+                {% if c.charge_count > 0 %}
+                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20" title="Protected: Category cannot be deleted while charges exist">
+                  <i data-lucide="file-text" class="w-3.5 h-3.5"></i>
+                  <span>{{ c.charge_count }} charge{{ c.charge_count|pluralize }}</span>
+                </span>
+                {% else %}
+                <span class="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-medium text-muted-foreground bg-muted/60 border border-border/60">
+                  0 charges (Unused)
+                </span>
+                {% endif %}
+              </td>
+              <td class="py-3 px-4 text-right" id="ec-cat-actions-cell-{{ c.id }}">
+                <div class="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onclick="startEditChargeCategory('{{ c.id }}')"
+                    class="h-8 px-3 text-xs font-semibold rounded-lg border border-input bg-card hover:bg-accent text-foreground transition-colors inline-flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                    title="Inline Edit / Rename Category"
+                  >
+                    <i data-lucide="edit-3" class="w-3.5 h-3.5 text-primary"></i>
+                    <span>Edit</span>
+                  </button>
+                  {% if c.charge_count > 0 %}
+                  <button
+                    type="button"
+                    onclick="showChargeCatProtectedWarning('{{ c.name|escapejs }}', {{ c.charge_count }}, '{{ c.id }}')"
+                    class="h-8 px-3 text-xs font-semibold rounded-lg border border-border bg-muted/40 text-muted-foreground/70 hover:text-amber-600 hover:border-amber-500/30 hover:bg-amber-500/10 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                    title="Protected: Cannot delete category with recorded charges"
+                  >
+                    <i data-lucide="shield-alert" class="w-3.5 h-3.5 text-amber-500"></i>
+                    <span>Protected</span>
+                  </button>
+                  {% else %}
+                  <button
+                    type="button"
+                    onclick="deleteChargeCategory('{{ c.id }}', '{{ c.name|escapejs }}')"
+                    class="h-8 px-3 text-xs font-semibold rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                    title="Delete unused category"
+                  >
+                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                    <span>Delete</span>
+                  </button>
+                  {% endif %}
+                </div>
+              </td>
+            </tr>
+            {% empty %}
+            <tr id="ecCatEmptyRow">
+              <td colspan="4" class="py-8 text-center text-xs text-muted-foreground">
+                No charge categories yet. Create your first category above (e.g. Study Material, ID Card, Lab Fee).
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Modal Footer -->
+    <div id="ecCatModalFooter" class="bg-muted/20 border-t">
+      <div class="flex items-center gap-2 text-xs text-muted-foreground">
+        <i data-lucide="shield-check" class="w-4 h-4 text-emerald-600 flex-shrink-0"></i>
+        <span>Categories with recorded charges are protected from deletion to maintain accounting integrity.</span>
+      </div>
+      <button
+        type="button"
+        id="ecCatModalDoneBtn"
+        onclick="closeManageChargeCategoriesModal()"
+        class="h-9 px-5 rounded-lg border bg-background hover:bg-muted text-xs font-semibold cursor-pointer shadow-2xs transition-colors flex-shrink-0"
+      >
+        Done
+      </button>
+    </div>
+  </div>
+</div>

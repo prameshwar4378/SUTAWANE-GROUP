@@ -78,6 +78,14 @@ def export_user_report_excel(report_data, meta=None):
         bottom=Side(style='double', color='1A2B4C')
     )
 
+    head_map = {
+        'COMBINED': 'Combined (Tuition + Extra)',
+        'TUITION': 'Tuition Fees Only',
+        'EXTRA': 'Extra Charges & Add-ons Only',
+    }
+    raw_head = str(meta.get('report_head') or report_data.get('report_head') or summary.get('report_head') or 'COMBINED').upper()
+    head_label = head_map.get(raw_head, 'Combined (Tuition + Extra)')
+
     # -------------------------------------------------------------------------
     # SHEET 1: EXECUTIVE OVERVIEW & KPI SUMMARY
     # -------------------------------------------------------------------------
@@ -91,7 +99,7 @@ def export_user_report_excel(report_data, meta=None):
     ws1.row_dimensions[1].height = 28
 
     ws1.merge_cells("A2:G2")
-    ws1["A2"] = f"Staff Member: {user_name} ({user_role}) | Scope: {branch_label} | Session: {session_label} | Period: {period_label} | Generated: {now_str}"
+    ws1["A2"] = f"Staff Member: {user_name} ({user_role}) | Scope: {branch_label} | Session: {session_label} | Head: {head_label} | Period: {period_label} | Generated: {now_str}"
     ws1["A2"].font = meta_font
     ws1["A2"].alignment = Alignment(horizontal="center", vertical="center")
     ws1.row_dimensions[2].height = 18
@@ -111,6 +119,8 @@ def export_user_report_excel(report_data, meta=None):
         c.border = THIN_BORDER
 
     tot_col = float(summary.get('total_collected', 0.0))
+    tot_tui_col = float(summary.get('total_tuition_collected', tot_col if raw_head != 'EXTRA' else 0.0))
+    tot_ext_col = float(summary.get('total_extra_collected', 0.0))
     cnt_col = int(summary.get('payments_count', 0))
     tot_exp = float(summary.get('total_expenses', 0.0))
     cnt_exp = int(summary.get('expenses_count', 0))
@@ -119,14 +129,28 @@ def export_user_report_excel(report_data, meta=None):
     tot_adm_fee = float(summary.get('total_agreed_fees', 0.0))
     cnt_disc = int(summary.get('discounts_count', 0))
     tot_disc = float(summary.get('total_discounts', 0.0))
+    cnt_ec = int(summary.get('extra_charges_count', len(report_data.get('extra_charges', []))))
+    tot_ec_billed = float(summary.get('total_extra_billed', 0.0))
+    tot_ec_pending = float(summary.get('total_extra_pending', 0.0))
 
+    col_note = (
+        f"Tuition {format_currency_inr(tot_tui_col)} | Extra {format_currency_inr(tot_ext_col)}"
+        if (tot_ext_col > 0 or raw_head != 'COMBINED') else "Active Inflows"
+    )
     kpi_rows = [
-        ("Fee Payments Realized", f"{cnt_col} receipts", tot_col, "Active Inflows"),
+        ("Fee Payments Realized", f"{cnt_col} receipts", tot_col, col_note),
         ("Center Operational Disbursements", f"{cnt_exp} vouchers", tot_exp, "Approved Expenses"),
         ("Net Operating Cash Movement", "Inflow - Outflow", net_val, "Surplus Balance" if net_val >= 0 else "Deficit"),
         ("New Student Admissions Registered", f"{cnt_adm} students", tot_adm_fee, "Agreed Fee Volume"),
         ("Fee Concessions & Discounts Granted", f"{cnt_disc} concessions", tot_disc, "Authorized Concessions"),
     ]
+    if cnt_ec > 0:
+        kpi_rows.append((
+            "Extra Charges & Add-ons Recorded",
+            f"{cnt_ec} items",
+            tot_ec_billed,
+            f"Pending Due: {format_currency_inr(tot_ec_pending)}"
+        ))
 
     for r_idx, (m_desc, m_cnt, m_val, m_note) in enumerate(kpi_rows, start=6):
         ws1.row_dimensions[r_idx].height = 20
@@ -151,21 +175,22 @@ def export_user_report_excel(report_data, meta=None):
         c4.border = THIN_BORDER
 
     # Mode-wise Breakdown Table
-    ws1.row_dimensions[12].height = 20
-    ws1["A12"] = "COLLECTIONS BREAKDOWN BY PAYMENT CHANNEL"
-    ws1["A12"].font = sec_font
+    sec2_row = 6 + len(kpi_rows) + 1
+    ws1.row_dimensions[sec2_row].height = 20
+    ws1.cell(row=sec2_row, column=1, value="COLLECTIONS BREAKDOWN BY PAYMENT CHANNEL").font = sec_font
 
     mode_headers = ["#", "Payment Mode / Channel", "Receipts Count", "Amount Collected (₹)", "Share (%)"]
-    ws1.row_dimensions[13].height = 22
+    hdr2_row = sec2_row + 1
+    ws1.row_dimensions[hdr2_row].height = 22
     for idx, mh in enumerate(mode_headers, start=1):
-        c = ws1.cell(row=13, column=idx, value=mh)
+        c = ws1.cell(row=hdr2_row, column=idx, value=mh)
         c.font = header_font
         c.fill = HEADER_FILL
         c.alignment = Alignment(horizontal="center" if idx in [1, 3, 5] else ("right" if idx == 4 else "left"), vertical="center")
         c.border = THIN_BORDER
 
     collections_by_mode = summary.get('collections_by_mode', [])
-    m_row = 14
+    m_row = hdr2_row + 1
     for idx, mb in enumerate(collections_by_mode, start=1):
         ws1.row_dimensions[m_row].height = 19
         pct = (float(mb['total']) / tot_col * 100) if tot_col > 0 else 0.0
@@ -198,7 +223,8 @@ def export_user_report_excel(report_data, meta=None):
     col_headers = [
         '#', 'Receipt No.', 'Payment Date', 'Student Code', 'Student Name', 'Roll No.',
         'Class / Course', 'Campus Branch', 'Academic Session', 'Payment Mode',
-        'Amount Paid (Rs.)', 'Payment Status', 'Received By', 'Initiated By'
+        'Amount Paid (Rs.)', 'Payment Status', 'Received By', 'Initiated By',
+        'Fee Head', 'Tuition Part (Rs.)', 'Extra Add-ons (Rs.)'
     ]
     max_col2 = get_column_letter(len(col_headers))
 
@@ -209,7 +235,7 @@ def export_user_report_excel(report_data, meta=None):
     ws2.row_dimensions[1].height = 28
 
     ws2.merge_cells(f"A2:{max_col2}2")
-    ws2["A2"] = f"Period: {period_label} | Total Receipts: {len(report_data.get('collections', []))} | Scope: {branch_label}"
+    ws2["A2"] = f"Period: {period_label} | Head: {head_label} | Total Receipts: {len(report_data.get('collections', []))} | Scope: {branch_label}"
     ws2["A2"].font = meta_font
     ws2["A2"].alignment = Alignment(horizontal="center", vertical="center")
     ws2.row_dimensions[2].height = 18
@@ -219,21 +245,40 @@ def export_user_report_excel(report_data, meta=None):
         c = ws2.cell(row=4, column=idx, value=h)
         c.font = header_font
         c.fill = HEADER_FILL
-        c.alignment = Alignment(horizontal="center" if idx in [1, 3, 4, 6, 10, 12] else ("right" if idx == 11 else "left"), vertical="center")
+        c.alignment = Alignment(horizontal="center" if idx in [1, 3, 4, 6, 10, 12] else ("right" if idx in [11, 16, 17] else "left"), vertical="center")
         c.border = THIN_BORDER
 
     cur_row = 5
     tot_col_sheet = 0.0
+    tot_tui_sheet = 0.0
+    tot_ext_sheet = 0.0
     active_col_cnt = 0
     voided_col_cnt = 0
     for idx, p in enumerate(report_data.get('collections', []), start=1):
         amt = float(p.get('amount') or 0.0)
+        ext_amt = float(p.get('extra_charge_amount') or 0.0)
+        tui_amt = float(p.get('tuition_amount') if p.get('tuition_amount') is not None else max(0.0, amt - ext_amt))
+        p_head = p.get('head_label')
+        if not p_head:
+            if ext_amt > 0 and tui_amt > 0:
+                p_head = 'Combined (Tuition + Extra)'
+            elif ext_amt > 0:
+                p_head = 'Extra Add-on'
+            else:
+                p_head = 'Tuition Fee'
+        p_items = p.get('extra_items') or ''
+        p_head_disp = f"{p_head} ({p_items})" if p_items else p_head
+
         p_status = str(p.get('status') or 'ACTIVE').upper()
         is_voided = bool(p.get('is_reversed')) or p_status in ('VOIDED', 'REVERSED', 'REFUNDED')
         if is_voided:
             voided_col_cnt += 1
         else:
             tot_col_sheet += amt
+            if raw_head != 'EXTRA':
+                tot_tui_sheet += tui_amt
+            if raw_head != 'TUITION':
+                tot_ext_sheet += ext_amt
             active_col_cnt += 1
         ws2.row_dimensions[cur_row].height = 20
 
@@ -252,6 +297,9 @@ def export_user_report_excel(report_data, meta=None):
             p_status,
             p.get('received_by') or 'Staff',
             p.get('created_by') or 'Staff',
+            p_head_disp,
+            tui_amt if raw_head != 'EXTRA' else 0.0,
+            ext_amt if raw_head != 'TUITION' else 0.0,
         ]
 
         for c_idx, val in enumerate(row_vals, start=1):
@@ -261,6 +309,10 @@ def export_user_report_excel(report_data, meta=None):
             if c_idx == 11:
                 cell.number_format = '₹#,##0.00'
                 cell.font = outflow_font if is_voided else paid_font
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif c_idx in [16, 17]:
+                cell.number_format = '₹#,##0.00'
+                cell.font = outflow_font if is_voided else normal_font
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             elif c_idx == 12:
                 cell.font = outflow_font if is_voided else paid_font
@@ -288,6 +340,12 @@ def export_user_report_excel(report_data, meta=None):
     tot_cell.font = totals_bold
     tot_cell.number_format = '₹#,##0.00'
     tot_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+    for sp_col, sp_val in ((16, tot_tui_sheet), (17, tot_ext_sheet)):
+        sc = ws2.cell(row=cur_row, column=sp_col, value=sp_val)
+        sc.font = totals_bold
+        sc.number_format = '₹#,##0.00'
+        sc.alignment = Alignment(horizontal="right", vertical="center")
 
     for col in range(1, len(col_headers) + 1):
         c = ws2.cell(row=cur_row, column=col)
@@ -588,6 +646,106 @@ def export_user_report_excel(report_data, meta=None):
         col_letter = get_column_letter(col[0].column)
         ws5.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 48)
 
+    # -------------------------------------------------------------------------
+    # SHEET 6: EXTRA CHARGES & ADD-ONS RECORDED
+    # -------------------------------------------------------------------------
+    extra_charges_rows = report_data.get('extra_charges', [])
+    ws6 = wb.create_sheet(title="Extra Charges")
+    ws6.views.sheetView[0].showGridLines = True
+
+    ec_headers = [
+        '#', 'Charge Date', 'Student Code', 'Student Name', 'Roll No.', 'Class / Course',
+        'Campus Branch', 'Academic Session', 'Category', 'Description / Item',
+        'Amount (Rs.)', 'Paid (Rs.)', 'Balance Due (Rs.)', 'Status', 'Receipts', 'Added By'
+    ]
+    max_col6 = get_column_letter(len(ec_headers))
+
+    ws6.merge_cells(f"A1:{max_col6}1")
+    ws6["A1"] = f"EXTRA CHARGES & ADD-ONS REGISTER — {user_name.upper()}"
+    ws6["A1"].font = title_font
+    ws6["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws6.row_dimensions[1].height = 28
+
+    ws6.merge_cells(f"A2:{max_col6}2")
+    ws6["A2"] = f"Period: {period_label} | Total Items: {len(extra_charges_rows)} | Scope: {branch_label}"
+    ws6["A2"].font = meta_font
+    ws6["A2"].alignment = Alignment(horizontal="center", vertical="center")
+    ws6.row_dimensions[2].height = 18
+
+    ws6.row_dimensions[4].height = 24
+    for idx, h in enumerate(ec_headers, start=1):
+        c = ws6.cell(row=4, column=idx, value=h)
+        c.font = header_font
+        c.fill = HEADER_FILL
+        c.alignment = Alignment(horizontal="center" if idx in [1, 2, 3, 5, 8, 14] else ("right" if idx in [11, 12, 13] else "left"), vertical="center")
+        c.border = THIN_BORDER
+
+    cur_row = 5
+    tot_ec_b = tot_ec_p = tot_ec_d = 0.0
+    for idx, ec in enumerate(extra_charges_rows, start=1):
+        b_v = float(ec.get('amount') or 0.0)
+        p_v = float(ec.get('paid_amount') or 0.0)
+        d_v = float(ec.get('balance_remaining') or 0.0)
+        tot_ec_b += b_v
+        tot_ec_p += p_v
+        tot_ec_d += d_v
+        ws6.row_dimensions[cur_row].height = 20
+
+        r_vals = [
+            idx,
+            ec.get('charge_date') or '—',
+            ec.get('student_code') or '—',
+            ec.get('student_name') or '—',
+            ec.get('roll_number') or '—',
+            ec.get('standard') or '—',
+            ec.get('branch_name') or '—',
+            ec.get('session_name') or '—',
+            ec.get('category_name') or '—',
+            ec.get('title') or '—',
+            b_v,
+            p_v,
+            d_v,
+            ec.get('status') or 'PENDING',
+            ec.get('receipt_numbers') or '—',
+            ec.get('created_by') or 'Staff',
+        ]
+        for c_idx, val in enumerate(r_vals, start=1):
+            cell = ws6.cell(row=cur_row, column=c_idx, value=val)
+            cell.font = normal_font
+            cell.border = THIN_BORDER
+            if c_idx in [11, 12, 13]:
+                cell.number_format = '₹#,##0.00'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.font = paid_font if c_idx == 12 else (outflow_font if c_idx == 13 and val > 0 else bold_font)
+            elif c_idx in [1, 2, 3, 5, 8, 14]:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                if c_idx == 14:
+                    cell.font = paid_font if str(val) == 'PAID' else outflow_font
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+                if c_idx in [4, 9]:
+                    cell.font = bold_font
+        cur_row += 1
+
+    ws6.row_dimensions[cur_row].height = 24
+    ws6.merge_cells(start_row=cur_row, start_column=1, end_row=cur_row, end_column=10)
+    lbl6 = ws6.cell(row=cur_row, column=1, value=f"TOTAL EXTRA CHARGES ({len(extra_charges_rows)} Items)")
+    lbl6.font = totals_bold
+    lbl6.alignment = Alignment(horizontal="right", vertical="center")
+    for ci, tv, tf in ((11, tot_ec_b, totals_bold), (12, tot_ec_p, paid_font), (13, tot_ec_d, outflow_font)):
+        tc = ws6.cell(row=cur_row, column=ci, value=tv)
+        tc.font = tf
+        tc.number_format = '₹#,##0.00'
+        tc.alignment = Alignment(horizontal="right", vertical="center")
+    for col in range(1, len(ec_headers) + 1):
+        c = ws6.cell(row=cur_row, column=col)
+        c.border = TOTALS_BORDER
+        c.fill = TOTALS_FILL
+    for col in ws6.columns:
+        max_len = max((len(str(c.value or '')) for c in col if c.row not in (1, 2, 3)), default=10)
+        col_letter = get_column_letter(col[0].column)
+        ws6.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 48)
+
     output = io.BytesIO()
     wb.save(output)
     return output.getvalue()
@@ -619,8 +777,19 @@ def export_user_report_pdf(report_data, meta=None):
     collections = report_data.get('collections', [])
     expenses = report_data.get('expenses', [])
     admissions = report_data.get('admissions', [])
+    extra_charges = report_data.get('extra_charges', [])
+
+    head_map = {
+        'COMBINED': 'Combined (Tuition + Extra)',
+        'TUITION': 'Tuition Fees Only',
+        'EXTRA': 'Extra Charges Only',
+    }
+    raw_head = str(meta.get('report_head') or report_data.get('report_head') or summary.get('report_head') or 'COMBINED').upper()
+    head_label = head_map.get(raw_head, 'Combined (Tuition + Extra)')
 
     tot_col = float(summary.get('total_collected', 0.0))
+    tot_tui_col = float(summary.get('total_tuition_collected', tot_col if raw_head != 'EXTRA' else 0.0))
+    tot_ext_col = float(summary.get('total_extra_collected', 0.0))
     cnt_col = int(summary.get('payments_count', 0))
     tot_exp = float(summary.get('total_expenses', 0.0))
     cnt_exp = int(summary.get('expenses_count', 0))
@@ -715,8 +884,8 @@ def export_user_report_pdf(report_data, meta=None):
     header_meta = {
         'branch_name': branch_label,
         'session_name': session_label,
-        'date_str': f"Staff: {user_name} ({user_role}) • Period: {period_label}",
-        'records_count': len(collections) + len(expenses) + len(admissions),
+        'date_str': f"Staff: {user_name} ({user_role}) • {head_label} • {period_label}",
+        'records_count': len(collections) + len(expenses) + len(admissions) + len(extra_charges),
     }
     story.extend(build_executive_pdf_header(
         doc_title=f"STAFF OPERATIONS AUDIT: {user_name.upper()}",
@@ -726,9 +895,14 @@ def export_user_report_pdf(report_data, meta=None):
     ))
 
     # 2. Executive 4-Metric Bar (Total 802pt)
+    col_sub_pdf = (
+        f"{cnt_col} Rcpts • Tui: {format_currency_inr(tot_tui_col)} | Ext: {format_currency_inr(tot_ext_col)}"
+        if (tot_ext_col > 0 or raw_head != 'COMBINED')
+        else f"{cnt_col} Receipts Realized"
+    )
     summary_bar = [
         [
-            Paragraph(f"<font size=7 color='#047857'><b>TOTAL COLLECTIONS</b></font><br/><font size=10 color='#065F46'><b>{format_currency_inr(tot_col)}</b></font><br/><font size=6.5 color='#047857'>{cnt_col} Receipts Realized</font>", styles['Normal']),
+            Paragraph(f"<font size=7 color='#047857'><b>TOTAL COLLECTIONS</b></font><br/><font size=10 color='#065F46'><b>{format_currency_inr(tot_col)}</b></font><br/><font size=6.5 color='#047857'>{safe_xml_text(col_sub_pdf)}</font>", styles['Normal']),
             Paragraph(f"<font size=7 color='#BE123C'><b>CENTER EXPENSES</b></font><br/><font size=10 color='#9F1239'><b>{format_currency_inr(tot_exp)}</b></font><br/><font size=6.5 color='#BE123C'>{cnt_exp} Vouchers Disbursed</font>", styles['Normal']),
             Paragraph(f"<font size=7 color='#{'047857' if net_val >= 0 else 'BE123C'}'><b>NET CASH MOVEMENT</b></font><br/><font size=10 color='#{'065F46' if net_val >= 0 else '9F1239'}'><b>{format_currency_inr(net_val)}</b></font><br/><font size=6.5 color='#64748B'>{'Surplus Contribution' if net_val >= 0 else 'Operational Deficit'}</font>", styles['Normal']),
             Paragraph(f"<font size=7 color='#1E40AF'><b>NEW ENROLLMENTS</b></font><br/><font size=10 color='#1E3A8A'><b>{cnt_adm} ADMISSIONS</b></font><br/><font size=6.5 color='#1E40AF'>Fee Vol: {format_currency_inr(summary.get('total_agreed_fees', 0.0))}</font>", styles['Normal']),
@@ -750,7 +924,7 @@ def export_user_report_pdf(report_data, meta=None):
     story.append(Spacer(1, 10))
 
     # 3. Part A: Fee Collections Inflows Table (Total width 802pt)
-    # [22, 115, 60, 135, 55, 80, 80, 50, 105, 100] = 802
+    # [20, 95, 55, 115, 48, 72, 68, 86, 45, 98, 100] = 802
     story.append(Paragraph(f"<b>Part A: Fee Payments Collected by {safe_xml_text(user_name)} ({cnt_col} Receipts Realized)</b>", section_title))
     story.append(Spacer(1, 4))
 
@@ -762,6 +936,7 @@ def export_user_report_pdf(report_data, meta=None):
         Paragraph("Roll No", hdr_style),
         Paragraph("Class / Course", hdr_style),
         Paragraph("Branch", hdr_style),
+        Paragraph("Fee Head", hdr_style),
         Paragraph("Mode", hdr_style),
         Paragraph("Received By", hdr_style),
         Paragraph("Amount (Rs.)", hdr_right_style),
@@ -769,6 +944,19 @@ def export_user_report_pdf(report_data, meta=None):
     col_rows_pdf = [col_headers_pdf]
     for idx, p in enumerate(collections, start=1):
         amt = float(p.get('amount') or 0.0)
+        ext_amt = float(p.get('extra_charge_amount') or 0.0)
+        tui_amt = float(p.get('tuition_amount') if p.get('tuition_amount') is not None else max(0.0, amt - ext_amt))
+        p_head = p.get('head_label')
+        if not p_head:
+            if ext_amt > 0 and tui_amt > 0:
+                p_head = 'Tuition + Extra'
+            elif ext_amt > 0:
+                p_head = 'Extra Add-on'
+            else:
+                p_head = 'Tuition Fee'
+        p_items = p.get('extra_items') or ''
+        p_head_disp = f"{p_head} ({p_items})" if p_items else p_head
+
         p_status = str(p.get('status') or 'ACTIVE').upper()
         is_voided = bool(p.get('is_reversed')) or p_status in ('VOIDED', 'REVERSED', 'REFUNDED')
         rec_num_txt = safe_xml_text(p.get('receipt_number'), '—')
@@ -782,6 +970,7 @@ def export_user_report_pdf(report_data, meta=None):
             Paragraph(safe_xml_text(p.get('roll_number'), '—'), cell_center),
             Paragraph(safe_xml_text(p.get('standard'), '—'), cell_normal),
             Paragraph(safe_xml_text(p.get('branch_name'), '—'), cell_normal),
+            Paragraph(safe_xml_text(p_head_disp), cell_normal),
             Paragraph(safe_xml_text(p.get('payment_mode'), '—'), cell_center),
             Paragraph(safe_xml_text(p.get('received_by'), 'Staff'), cell_normal),
             Paragraph(safe_xml_text(format_currency_inr(amt)), cell_red if is_voided else cell_green),
@@ -789,18 +978,18 @@ def export_user_report_pdf(report_data, meta=None):
 
     col_rows_pdf.append([
         Paragraph(f"<b>TOTAL REALIZED INFLOWS ({cnt_col} Active Receipts)</b>", cell_bold),
-        "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "",
         Paragraph(safe_xml_text(format_currency_inr(tot_col)), cell_green),
     ])
 
-    col_tbl = Table(col_rows_pdf, colWidths=[22, 115, 60, 135, 55, 80, 80, 50, 105, 100])
+    col_tbl = Table(col_rows_pdf, colWidths=[20, 95, 55, 115, 48, 72, 68, 86, 45, 98, 100])
     col_tbl.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor(COLOR_NAVY_SECONDARY)),
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('TOPPADDING', (0, 0), (-1, -1), 2.5),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 2.5),
         ('GRID', (0, 0), (-1, -2), 0.5, colors.HexColor(COLOR_BORDER)),
-        ('SPAN', (0, -1), (8, -1)),
+        ('SPAN', (0, -1), (9, -1)),
         ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor(COLOR_BG_TOTALS)),
         ('LINEABOVE', (0, -1), (-1, -1), 1.2, colors.HexColor(COLOR_NAVY_PRIMARY)),
         ('ROWBACKGROUNDS', (0, 1), (-1, -2), [colors.white, colors.HexColor('#F8FAFC')]),
@@ -918,6 +1107,64 @@ def export_user_report_pdf(report_data, meta=None):
         ('ROWBACKGROUNDS', (0, 1), (-1, -2), [colors.white, colors.HexColor('#F8FAFC')]),
     ]))
     story.append(adm_tbl)
+
+    if extra_charges:
+        story.append(Spacer(1, 12))
+        story.append(Paragraph(f"<b>Part D: Extra Charges &amp; Add-ons Recorded ({len(extra_charges)} Items)</b>", section_title))
+        story.append(Spacer(1, 4))
+        ec_headers_pdf = [
+            Paragraph("#", hdr_style),
+            Paragraph("Date", hdr_style),
+            Paragraph("Student Name", hdr_style),
+            Paragraph("Roll No", hdr_style),
+            Paragraph("Branch", hdr_style),
+            Paragraph("Category", hdr_style),
+            Paragraph("Description / Item", hdr_style),
+            Paragraph("Billed (Rs.)", hdr_right_style),
+            Paragraph("Paid (Rs.)", hdr_right_style),
+            Paragraph("Balance (Rs.)", hdr_right_style),
+        ]
+        ec_rows_pdf = [ec_headers_pdf]
+        tot_ec_b = tot_ec_p = tot_ec_d = 0.0
+        for idx, ec in enumerate(extra_charges, start=1):
+            b_v = float(ec.get('amount') or 0.0)
+            p_v = float(ec.get('paid_amount') or 0.0)
+            d_v = float(ec.get('balance_remaining') or 0.0)
+            tot_ec_b += b_v
+            tot_ec_p += p_v
+            tot_ec_d += d_v
+            ec_rows_pdf.append([
+                Paragraph(str(idx), cell_center),
+                Paragraph(safe_xml_text(ec.get('charge_date'), '—'), cell_center),
+                Paragraph(safe_xml_text(ec.get('student_name'), '—'), cell_bold),
+                Paragraph(safe_xml_text(ec.get('roll_number'), '—'), cell_center),
+                Paragraph(safe_xml_text(ec.get('branch_name'), '—'), cell_normal),
+                Paragraph(safe_xml_text(ec.get('category_name'), '—'), cell_bold),
+                Paragraph(safe_xml_text(ec.get('title'), '—'), cell_normal),
+                Paragraph(safe_xml_text(format_currency_inr(b_v)), cell_normal),
+                Paragraph(safe_xml_text(format_currency_inr(p_v)), cell_green),
+                Paragraph(safe_xml_text(format_currency_inr(d_v)), cell_red if d_v > 0 else cell_normal),
+            ])
+        ec_rows_pdf.append([
+            Paragraph(f"<b>TOTAL EXTRA CHARGES ({len(extra_charges)} Items)</b>", cell_bold),
+            "", "", "", "", "", "",
+            Paragraph(safe_xml_text(format_currency_inr(tot_ec_b)), cell_bold),
+            Paragraph(safe_xml_text(format_currency_inr(tot_ec_p)), cell_green),
+            Paragraph(safe_xml_text(format_currency_inr(tot_ec_d)), cell_red if tot_ec_d > 0 else cell_bold),
+        ])
+        ec_tbl = Table(ec_rows_pdf, colWidths=[20, 58, 118, 48, 68, 72, 178, 80, 80, 80])
+        ec_tbl.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor(COLOR_NAVY_SECONDARY)),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('TOPPADDING', (0, 0), (-1, -1), 2.5),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 2.5),
+            ('GRID', (0, 0), (-1, -2), 0.5, colors.HexColor(COLOR_BORDER)),
+            ('SPAN', (0, -1), (6, -1)),
+            ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor(COLOR_BG_TOTALS)),
+            ('LINEABOVE', (0, -1), (-1, -1), 1.2, colors.HexColor(COLOR_NAVY_PRIMARY)),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -2), [colors.white, colors.HexColor('#F8FAFC')]),
+        ]))
+        story.append(ec_tbl)
 
     doc.build(story, canvasmaker=ExecutiveLandscapeCanvas)
     buffer.seek(0)

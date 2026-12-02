@@ -29,6 +29,21 @@
     <td class="py-2.5 px-3 font-medium text-foreground">
       {{ p.admission.standard|default:"General" }}
     </td>
+    <td class="py-2.5 px-3 text-left">
+      <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold {% if p.report_head_type == 'EXTRA' %}bg-amber-500/15 text-amber-800 border border-amber-500/30{% elif p.report_head_type == 'COMBINED' %}bg-indigo-500/15 text-indigo-700 border border-indigo-500/30{% else %}bg-blue-500/10 text-blue-700 border border-blue-500/20{% endif %}">
+        {{ p.report_head_label|default:"Tuition Fee" }}
+      </span>
+      {% if p.report_head_type == 'COMBINED' %}
+      <div class="text-[10px] text-muted-foreground font-mono mt-0.5">
+        T: ₹{{ p.report_tuition_amount|floatformat:0|intcomma }} + E: ₹{{ p.report_extra_amount|floatformat:0|intcomma }}
+      </div>
+      {% endif %}
+      {% if p.report_extra_items %}
+      <div class="text-[10px] text-muted-foreground truncate max-w-[180px]" title="{{ p.report_extra_items }}">
+        {{ p.report_extra_items }}
+      </div>
+      {% endif %}
+    </td>
     <td class="py-2.5 px-3 text-center">
       <span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-primary/10 text-primary">
         {{ p.payment_mode }}
@@ -49,7 +64,7 @@
       {{ p.payment_date|date:"d M Y" }}
     </td>
     <td class="py-2.5 px-3 text-right font-black {% if p.is_reversed %}text-muted-foreground line-through opacity-70{% else %}text-emerald-700 dark:text-emerald-400{% endif %}">
-      ₹{{ p.total_amount|floatformat:0|intcomma }}
+      ₹{{ p.report_effective_amount|default:p.total_amount|floatformat:0|intcomma }}
     </td>
     <td class="py-2.5 px-3 text-center no-print">
       <div class="flex items-center justify-center gap-1.5">
@@ -75,7 +90,7 @@
   </tr>
 {% empty %}
   <tr>
-    <td colspan="10" class="text-center py-8 text-xs text-muted-foreground">
+    <td colspan="11" class="text-center py-8 text-xs text-muted-foreground">
       No fee payment receipts found for this period or search criteria.
     </td>
   </tr>

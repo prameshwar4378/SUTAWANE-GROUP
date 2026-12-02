@@ -32,6 +32,31 @@ from .export_theme import (
 )
 
 
+def _format_due_head_label(d, view_mode='INDIVIDUAL'):
+    """Build a concise, informative Fee Head / Particular label for Excel and PDF exports."""
+    head_lbl = d.get('label') or d.get('due_type_label') or 'Tuition Fee'
+    extra_summary = (d.get('extra_items_summary') or '').strip()
+    if view_mode == 'COMBINED':
+        parts = []
+        t_bal = float(d.get('tuition_part_balance') or 0.0)
+        e_bal = float(d.get('extra_part_balance') or 0.0)
+        p_bal = float(d.get('prior_part_balance') or 0.0)
+        if t_bal > 0:
+            parts.append(f"Tuition ₹{t_bal:,.0f}")
+        if e_bal > 0:
+            extra_tag = f"Extra ₹{e_bal:,.0f}"
+            if extra_summary and extra_summary not in head_lbl:
+                extra_tag = f"{extra_tag} ({extra_summary})"
+            parts.append(extra_tag)
+        if p_bal > 0:
+            parts.append(f"Prior ₹{p_bal:,.0f}")
+        if parts:
+            return f"{head_lbl}: {' + '.join(parts)}"
+    elif extra_summary and extra_summary not in head_lbl and d.get('due_type') != 'EXTRA_CHARGE':
+        return f"{head_lbl} ({extra_summary})"
+    return head_lbl
+
+
 def export_dues_to_excel(dues_list, meta=None):
     """
     Generates an Excel workbook (.xlsx) containing filtered student dues.
@@ -49,6 +74,11 @@ def export_dues_to_excel(dues_list, meta=None):
     meta = meta or {}
     branch_name = meta.get('branch_name') or 'All Branches'
     session_name = meta.get('session_name') or 'All Sessions'
+    view_mode = meta.get('view_mode') or 'INDIVIDUAL'
+    view_mode_label = meta.get('view_mode_label') or (
+        'Student-Wise Combined' if view_mode == 'COMBINED' else 'Itemized Register'
+    )
+    row_unit = 'students' if view_mode == 'COMBINED' else 'items'
     now_str = timezone.localtime().strftime("%d-%b-%Y %I:%M %p")
 
     # Font and Fill definitions
@@ -81,9 +111,10 @@ def export_dues_to_excel(dues_list, meta=None):
         ("Class / Standard", 16),
         ("Branch Location", 20),
         ("Academic Session", 14),
+        ("Fee Head / Particular", 26),
         ("Parent Mobile", 15),
         ("Due Date", 14),
-        ("Installment Due (₹)", 18),
+        ("Fee / Installment Due (₹)", 18),
         ("Amount Paid (₹)", 16),
         ("Balance Due (₹)", 18),
         ("Due Status", 14),
@@ -96,7 +127,7 @@ def export_dues_to_excel(dues_list, meta=None):
         # Add Header row
         for col_idx, (header_text, width) in enumerate(headers, start=1):
             cell = ws.cell(row=header_row, column=col_idx, value=header_text)
-            cell.alignment = Alignment(horizontal="center" if col_idx in [1, 3, 4, 6, 7, 8, 12] else ("left" if col_idx in [2, 5] else "right"), vertical="center")
+            cell.alignment = Alignment(horizontal="center" if col_idx in [1, 3, 4, 6, 8, 9, 13] else ("left" if col_idx in [2, 5, 7] else "right"), vertical="center")
 
         current_row = 5
         tot_fee = 0.0
@@ -108,6 +139,7 @@ def export_dues_to_excel(dues_list, meta=None):
             p_amt = float(d.get('amount_paid') or 0.0)
             b_amt = float(d.get('balance_remaining') or 0.0)
             status = d.get('status') or 'DUE'
+            head_lbl = _format_due_head_label(d, view_mode)
 
             tot_fee += f_amt
             tot_paid += p_amt
@@ -120,6 +152,7 @@ def export_dues_to_excel(dues_list, meta=None):
                 d.get('standard') or '—',
                 d.get('branch_name') or '—',
                 d.get('session_name') or '—',
+                head_lbl,
                 d.get('parent_phone') or '—',
                 d.get('due_date_formatted') or '—',
                 f_amt,
@@ -133,18 +166,18 @@ def export_dues_to_excel(dues_list, meta=None):
                 cell = ws.cell(row=current_row, column=col_idx, value=val)
                 cell.border = thin_border
 
-                if col_idx in [9, 10, 11]:
+                if col_idx in [10, 11, 12]:
                     cell.number_format = '₹#,##0'
                     cell.alignment = Alignment(horizontal="right", vertical="center")
-                    if col_idx == 10:
+                    if col_idx == 11:
                         cell.font = paid_font
-                    elif col_idx == 11:
+                    elif col_idx == 12:
                         cell.font = due_font
                     else:
                         cell.font = bold_font
-                elif col_idx in [1, 3, 4, 6, 7, 8, 12]:
+                elif col_idx in [1, 3, 4, 6, 8, 9, 13]:
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                    cell.font = due_font if col_idx == 12 and status in ('DUE', 'OVERDUE') else normal_font
+                    cell.font = due_font if col_idx == 13 and status in ('DUE', 'OVERDUE') else normal_font
                 else:
                     cell.alignment = Alignment(horizontal="left", vertical="center")
                     cell.font = bold_font if col_idx == 2 else normal_font
@@ -153,40 +186,44 @@ def export_dues_to_excel(dues_list, meta=None):
 
         # Totals Row
         ws.row_dimensions[current_row].height = 24
-        ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=8)
-        lbl_cell = ws.cell(row=current_row, column=1, value=f"TOTALS ({len(records)} accounts)")
+        ws.merge_cells(start_row=current_row, start_column=1, end_row=current_row, end_column=9)
+        lbl_cell = ws.cell(row=current_row, column=1, value=f"TOTALS ({len(records)} {row_unit})")
         lbl_cell.font = totals_bold
         lbl_cell.alignment = Alignment(horizontal="right", vertical="center")
 
-        c_fee = ws.cell(row=current_row, column=9, value=tot_fee)
+        c_fee = ws.cell(row=current_row, column=10, value=tot_fee)
         c_fee.font = totals_bold
         c_fee.number_format = '₹#,##0'
         c_fee.alignment = Alignment(horizontal="right", vertical="center")
 
-        c_paid = ws.cell(row=current_row, column=10, value=tot_paid)
+        c_paid = ws.cell(row=current_row, column=11, value=tot_paid)
         c_paid.font = totals_paid
         c_paid.number_format = '₹#,##0'
         c_paid.alignment = Alignment(horizontal="right", vertical="center")
 
-        c_bal = ws.cell(row=current_row, column=11, value=tot_bal)
+        c_bal = ws.cell(row=current_row, column=12, value=tot_bal)
         c_bal.font = totals_due
         c_bal.number_format = '₹#,##0'
         c_bal.alignment = Alignment(horizontal="right", vertical="center")
 
-        ws.cell(row=current_row, column=12, value="")
+        ws.cell(row=current_row, column=13, value="")
 
-        for col in range(1, 13):
+        for col in range(1, 14):
             c = ws.cell(row=current_row, column=col)
             c.border = totals_border
             c.fill = totals_fill
 
         # Apply Title Banner and Column Widths
-        meta_str = f"SCOPE: {sheet_scope_label}  |  DATE: {now_str}  |  TOTAL PENDING: {len(records)} accounts"
+        due_head_label = meta.get('due_head_label')
+        head_suffix = f"  |  HEAD: {due_head_label}" if due_head_label else ""
+        mode_suffix = f"  |  VIEW: {view_mode_label}"
+        meta_str = f"SCOPE: {sheet_scope_label}{mode_suffix}{head_suffix}  |  DATE: {now_str}  |  TOTAL PENDING: {len(records)} {row_unit}"
         format_excel_worksheet(ws, "SUTAWANE CLASSES — STUDENT FEE DUES & OUTSTANDING BALANCES", meta_str, header_row=4)
 
     # 1. Main Sheet: All Filtered Dues
     ws_main = wb.active
-    populate_sheet(ws_main, dues_list, "Consolidated Dues", f"{branch_name} • {session_name}")
+    main_sheet_title = "Student-Wise Dues" if view_mode == 'COMBINED' else "Consolidated Dues"
+    populate_sheet(ws_main, dues_list, main_sheet_title, f"{branch_name} • {session_name}")
 
     # 2. Multi-Sheet Data Isolation: Group by Branch if multiple branches exist
     branches_present = sorted(list({d.get('branch_name') for d in dues_list if d.get('branch_name') and d.get('branch_name') != '—'}))
@@ -314,21 +351,31 @@ def export_dues_to_pdf(dues_list, meta=None):
 
     story = []
 
+    view_mode = meta.get('view_mode') or 'INDIVIDUAL'
+    view_mode_label = meta.get('view_mode_label') or (
+        'Student-Wise Combined' if view_mode == 'COMBINED' else 'Itemized Register'
+    )
+    due_head_label = meta.get('due_head_label')
+    date_parts = [date_str, view_mode_label]
+    if due_head_label:
+        date_parts.append(due_head_label)
+
     # 1. Executive Snapshot Header
+    unique_students_count = len({d.get('student_id') for d in dues_list})
     meta_dict = {
         'institute_name': meta.get('institute_name') or 'SUTAWANE CLASSES VAIJAPUR',
         'branch_name': branch_name,
         'session_name': session_name,
         'branch_logo': meta.get('branch_logo'),
-        'date_str': date_str,
-        'records_count': len({d.get('student_id') for d in dues_list}),
+        'date_str': " | ".join(date_parts),
+        'records_count': unique_students_count,
     }
-    unique_students_count = len({d.get('student_id') for d in dues_list})
+    row_noun = 'Accounts' if view_mode == 'COMBINED' else 'Items'
     story.extend(build_executive_pdf_header(
         "STUDENT FEE DUES & OUTSTANDING BALANCES REPORT",
         meta=meta_dict,
         report_badge_label="PENDING:",
-        report_badge_value=f"{unique_students_count} Students ({len(dues_list)} Installments)"
+        report_badge_value=f"{unique_students_count} Students ({len(dues_list)} {row_noun})"
     ))
 
     # 2. Table Data
@@ -340,10 +387,11 @@ def export_dues_to_pdf(dues_list, meta=None):
             "Class",
             "Branch",
             "Phone",
+            "Fee Head / Item",
             "Due Date",
-            "Installment Due (Rs.)",
-            "Amount Paid (Rs.)",
-            "Balance Due (Rs.)",
+            "Due (Rs.)",
+            "Paid (Rs.)",
+            "Balance (Rs.)",
             "Status"
         ]
     ]
@@ -356,6 +404,7 @@ def export_dues_to_pdf(dues_list, meta=None):
         f_amt = float(d.get('amount_due') or 0.0)
         p_amt = float(d.get('amount_paid') or 0.0)
         b_amt = float(d.get('balance_remaining') or 0.0)
+        head_lbl = _format_due_head_label(d, view_mode)
 
         total_fee += f_amt
         total_paid += p_amt
@@ -368,6 +417,7 @@ def export_dues_to_pdf(dues_list, meta=None):
             Paragraph(safe_xml_text(d.get('standard'), '—'), cell_center),
             Paragraph(safe_xml_text(d.get('branch_name'), '—'), cell_normal),
             Paragraph(safe_xml_text(d.get('parent_phone'), '—'), cell_center),
+            Paragraph(safe_xml_text(head_lbl), cell_normal),
             Paragraph(safe_xml_text(d.get('due_date_formatted'), '—'), cell_center),
             Paragraph(safe_xml_text(format_currency_inr(f_amt)), cell_fee),
             Paragraph(safe_xml_text(format_currency_inr(p_amt)), cell_green),
@@ -377,8 +427,8 @@ def export_dues_to_pdf(dues_list, meta=None):
 
     # 3. Totals Row
     table_data.append([
-        Paragraph(f"<b>TOTALS ({len(dues_list)} accounts)</b>", cell_bold),
-        "", "", "", "", "", "",
+        Paragraph(f"<b>TOTALS ({len(dues_list)} {'accounts' if view_mode == 'COMBINED' else 'items'})</b>", cell_bold),
+        "", "", "", "", "", "", "",
         Paragraph(f"<b>{format_currency_inr(total_fee)}</b>", cell_fee),
         Paragraph(f"<b>{format_currency_inr(total_paid)}</b>", cell_green),
         Paragraph(f"<b>{format_currency_inr(total_balance)}</b>", cell_red),
@@ -386,7 +436,7 @@ def export_dues_to_pdf(dues_list, meta=None):
     ])
 
     # Table Column Widths (Sum = 802 points, fits Landscape A4)
-    col_widths = [22, 130, 65, 60, 110, 75, 65, 75, 70, 80, 50]
+    col_widths = [20, 108, 52, 48, 84, 64, 96, 58, 68, 64, 78, 62]
 
     t = Table(table_data, colWidths=col_widths, repeatRows=1)
     t.setStyle(TableStyle([
@@ -398,15 +448,16 @@ def export_dues_to_pdf(dues_list, meta=None):
         ('TOPPADDING', (0, 0), (-1, 0), 5.5),
         ('ALIGN', (0, 0), (0, -1), 'CENTER'),
         ('ALIGN', (2, 0), (3, -1), 'CENTER'),
-        ('ALIGN', (5, 0), (6, -1), 'CENTER'),
-        ('ALIGN', (7, 0), (9, -1), 'RIGHT'),
-        ('ALIGN', (10, 0), (10, -1), 'CENTER'),
+        ('ALIGN', (5, 0), (5, -1), 'CENTER'),
+        ('ALIGN', (7, 0), (7, -1), 'CENTER'),
+        ('ALIGN', (8, 0), (10, -1), 'RIGHT'),
+        ('ALIGN', (11, 0), (11, -1), 'CENTER'),
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor(COLOR_BORDER)),
         ('ROWBACKGROUNDS', (0, 1), (-1, -2), [colors.white, colors.HexColor('#F8FAFC')]),
         ('TOPPADDING', (0, 1), (-1, -1), 4.5),
         ('BOTTOMPADDING', (0, 1), (-1, -1), 4.5),
-        ('SPAN', (0, -1), (6, -1)),
+        ('SPAN', (0, -1), (7, -1)),
         ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor(COLOR_BG_TOTALS)),
         ('LINEABOVE', (0, -1), (-1, -1), 1.25, colors.HexColor(COLOR_NAVY_PRIMARY)),
         ('LINEBELOW', (0, -1), (-1, -1), 1.25, colors.HexColor(COLOR_NAVY_PRIMARY)),

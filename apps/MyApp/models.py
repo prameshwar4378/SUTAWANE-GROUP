@@ -301,7 +301,6 @@ class StudentAdmission(models.Model):
     class Meta:
         db_table = 'StudentAdmission'
         unique_together = (
-            ('student', 'session'),
             ('branch', 'session', 'roll_number'),
         )
         indexes = [
@@ -515,6 +514,11 @@ class Payment(models.Model):
     previous_due = models.ForeignKey(PreviousSessionDue, on_delete=models.RESTRICT, null=True, blank=True, related_name='payments', db_column='previousDueId')
     receipt_number = models.CharField(unique=True, max_length=100, db_column='receiptNumber')
     total_amount = models.DecimalField(max_digits=12, decimal_places=2, db_column='totalAmount', validators=[MinValueValidator(0)])
+    extra_charge_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        db_column='extraChargeAmount', validators=[MinValueValidator(0)],
+        help_text='Portion of total_amount allocated to StudentExtraCharge add-ons (non-tuition)',
+    )
     payment_date = models.DateTimeField(default=timezone.now, db_column='paymentDate')
     payment_mode = models.CharField(max_length=50, choices=PAYMENT_MODE_CHOICES, db_column='paymentMode')
     reference_number = models.CharField(max_length=100, null=True, blank=True, db_column='referenceNumber')
@@ -546,7 +550,17 @@ class Payment(models.Model):
         ]
         constraints = [
             models.CheckConstraint(condition=models.Q(total_amount__gte=0), name='payment_total_non_negative'),
+            models.CheckConstraint(condition=models.Q(extra_charge_amount__gte=0), name='payment_extra_charge_non_negative'),
         ]
+
+    @property
+    def tuition_amount(self):
+        """Portion of this payment applied toward Tuition FeePlan (never includes previous_due or extra charges)."""
+        if self.previous_due_id:
+            return Decimal('0.00')
+        tot = self.total_amount or Decimal('0.00')
+        ext = self.extra_charge_amount or Decimal('0.00')
+        return max(Decimal('0.00'), tot - ext)
 
     def __str__(self):
         return f"Receipt #{self.receipt_number} - ₹{self.total_amount} ({self.student.full_name})"
@@ -1209,6 +1223,137 @@ class WebsiteCampus(models.Model):
             invalidate_global_context_cache()
         except Exception:
             pass
+
+
+# -------------------------------------------------------------
+# Student Extra Charges & Charge Categories (Isolated Module)
+# -------------------------------------------------------------
+
+class ExtraChargeCategory(models.Model):
+    id = models.CharField(primary_key=True, max_length=36, default=generate_uuid, editable=False)
+    name = models.CharField(unique=True, max_length=150)
+    is_active = models.BooleanField(default=True, db_column='isActive')
+    sort_order = models.IntegerField(default=0, db_column='sortOrder')
+    created_at = models.DateTimeField(default=timezone.now, db_column='createdAt')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updatedAt')
+
+    class Meta:
+        db_table = 'ExtraChargeCategory'
+        indexes = [
+            models.Index(fields=['is_active', 'sort_order']),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class StudentExtraCharge(models.Model):
+    STATUS_CHOICES = (
+        ('PENDING', 'Pending'),
+        ('PARTIAL', 'Partial'),
+        ('PAID', 'Paid'),
+    )
+    PAYMENT_MODE_CHOICES = (
+        ('CASH', 'Cash'),
+        ('UPI', 'UPI / QR Code'),
+        ('BANK_TRANSFER', 'Bank Transfer / NEFT / IMPS'),
+        ('CHEQUE', 'Cheque / DD'),
+        ('OTHER', 'Other'),
+    )
+
+    id = models.CharField(primary_key=True, max_length=36, default=generate_uuid, editable=False)
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name='extra_charges', db_column='studentId')
+    admission = models.ForeignKey(
+        StudentAdmission, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='extra_charges', db_column='admissionId'
+    )
+    branch = models.ForeignKey(Branch, on_delete=models.RESTRICT, related_name='extra_charges', db_column='branchId')
+    session = models.ForeignKey(
+        AcademicSession, on_delete=models.RESTRICT, null=True, blank=True,
+        related_name='extra_charges', db_column='sessionId'
+    )
+    category = models.ForeignKey(ExtraChargeCategory, on_delete=models.PROTECT, related_name='charges', db_column='categoryId')
+    title = models.CharField(max_length=200, null=True, blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, validators=[MinValueValidator(0)])
+    paid_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        db_column='paidAmount', validators=[MinValueValidator(0)]
+    )
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING')
+    payment_mode = models.CharField(max_length=50, choices=PAYMENT_MODE_CHOICES, null=True, blank=True, db_column='paymentMode')
+    charge_date = models.DateTimeField(default=timezone.now, db_column='chargeDate')
+    notes = models.TextField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        'User', on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='created_extra_charges', db_column='createdById'
+    )
+    created_at = models.DateTimeField(default=timezone.now, db_column='createdAt')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updatedAt')
+
+    class Meta:
+        db_table = 'StudentExtraCharge'
+        indexes = [
+            models.Index(fields=['student']),
+            models.Index(fields=['admission']),
+            models.Index(fields=['category']),
+            models.Index(fields=['status']),
+            models.Index(fields=['charge_date']),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount__gte=0), name='extra_charge_amount_non_negative'),
+            models.CheckConstraint(condition=models.Q(paid_amount__gte=0), name='extra_charge_paid_non_negative'),
+        ]
+
+    @property
+    def balance_remaining(self):
+        return max(Decimal('0.00'), (self.amount or Decimal('0.00')) - (self.paid_amount or Decimal('0.00')))
+
+    def sync_status(self):
+        amt = self.amount or Decimal('0.00')
+        paid = self.paid_amount or Decimal('0.00')
+        if paid >= amt and amt > Decimal('0.00'):
+            self.status = 'PAID'
+        elif paid > Decimal('0.00'):
+            self.status = 'PARTIAL'
+        else:
+            self.status = 'PENDING'
+
+    def __str__(self):
+        return f"{self.student.full_name} - {self.category.name} (₹{self.amount})"
+
+
+class ExtraChargePaymentAllocation(models.Model):
+    id = models.CharField(primary_key=True, max_length=36, default=generate_uuid, editable=False)
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name='extra_charge_allocations', db_column='paymentId')
+    extra_charge = models.ForeignKey(
+        StudentExtraCharge, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='payment_allocations', db_column='extraChargeId'
+    )
+    charge_label = models.CharField(max_length=255, default='', blank=True, db_column='chargeLabel')
+    allocated_amount = models.DecimalField(max_digits=12, decimal_places=2, db_column='allocatedAmount', validators=[MinValueValidator(0)])
+    created_at = models.DateTimeField(default=timezone.now, db_column='createdAt')
+
+    class Meta:
+        db_table = 'ExtraChargePaymentAllocation'
+        indexes = [
+            models.Index(fields=['payment']),
+            models.Index(fields=['extra_charge']),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(allocated_amount__gte=0), name='extra_charge_allocation_non_negative'),
+        ]
+
+    @property
+    def display_label(self):
+        if self.extra_charge:
+            cat_name = self.extra_charge.category.name if self.extra_charge.category else 'Extra Charge'
+            title = (self.extra_charge.title or '').strip()
+            return f"{cat_name} — {title}" if title else cat_name
+        return self.charge_label or 'Extra Charge'
+
+    def __str__(self):
+        return f"Extra Alloc: ₹{self.allocated_amount} to {self.display_label}"
+
 
 
 

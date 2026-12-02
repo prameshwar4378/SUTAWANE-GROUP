@@ -3,7 +3,8 @@ from .models import (
     SystemSetting, HealthLog, User, Branch, AcademicSession, Course,
     Student, StudentAdmission, FeePlan, FeeDiscount, Installment,
     PreviousSessionDue, Payment, PaymentAllocation, ReceiptCounter,
-    ExpenseCategory, Expense, ExpenseAttachment
+    ExpenseCategory, Expense, ExpenseAttachment,
+    ExtraChargeCategory, StudentExtraCharge, ExtraChargePaymentAllocation,
 )
 
 
@@ -107,3 +108,6 @@ admin.site.register(Installment)
 admin.site.register(PaymentAllocation)
 admin.site.register(FeeDiscount)
 admin.site.register(ExpenseAttachment)
+admin.site.register(ExtraChargeCategory)
+admin.site.register(StudentExtraCharge)
+admin.site.register(ExtraChargePaymentAllocation)

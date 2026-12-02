@@ -1,17 +1,148 @@
-<div id="collectFeeModalBackdrop" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-  <div class="bg-card text-card-foreground border border-border rounded-xl shadow-2xl w-full max-w-lg my-auto overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+<style>
+  #collectFeeModalBackdrop {
+    padding: 0.75rem;
+  }
+  #collectFeeModalDialog {
+    width: 100%;
+    max-width: 920px;
+    max-height: 90vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #collectFeeModalDialog.is-success-view {
+    max-width: 500px;
+  }
+  #collectFeeModalBody {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0.875rem 1rem;
+  }
+  #collectFeeModalGrid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.875rem;
+    align-items: start;
+  }
+  .cf-target-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+  }
+  .cf-subgrid-2 {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.625rem;
+    align-items: end;
+  }
+  @media (min-width: 560px) {
+    .cf-subgrid-2 {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 768px) {
+    #collectFeeModalGrid {
+      grid-template-columns: minmax(255px, 4.5fr) minmax(360px, 7.5fr);
+      gap: 1rem;
+    }
+  }
+  .cf-scope-panel {
+    padding: 0.625rem 0.75rem;
+    border-radius: 0.75rem;
+    border: 1px solid #c7d2fe;
+    background-color: #f5f7ff;
+  }
+  .cf-scope-label {
+    color: #312e81;
+  }
+  .cf-scope-panel .searchable-select-trigger {
+    height: auto !important;
+    min-height: 34px !important;
+    padding-top: 0.35rem !important;
+    padding-bottom: 0.35rem !important;
+  }
+  .cf-scope-panel .searchable-select-label {
+    white-space: normal !important;
+    word-break: break-word;
+    line-height: 1.3;
+  }
+  .cf-tuition-chip {
+    background-color: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1e3a8a;
+  }
+  .cf-extra-chip {
+    background-color: #eef2ff;
+    border: 1px solid #c7d2fe;
+    color: #3730a3;
+  }
+  .cf-amount-box {
+    display: flex;
+    align-items: stretch;
+    width: 100%;
+    height: 50px;
+    border-radius: 0.75rem;
+    border: 2px solid #10b981;
+    background-color: #ffffff;
+    box-shadow: 0 1px 3px rgba(16, 185, 129, 0.12);
+    overflow: hidden;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .cf-amount-box:focus-within {
+    border-color: #059669;
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+  }
+  .cf-amount-prefix {
+    width: 48px;
+    flex: 0 0 48px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(180deg, #ecfdf5 0%, #d1fae5 100%);
+    border-right: 1.5px solid #a7f3d0;
+    color: #047857;
+    user-select: none;
+  }
+  #modalPaymentAmountInput {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
+    border: 0 !important;
+    outline: none !important;
+    box-shadow: none !important;
+    background: transparent;
+    padding: 0 0.875rem;
+    font-size: 1.375rem;
+    font-weight: 800;
+    line-height: 1.2;
+    color: #064e3b;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.015em;
+  }
+  #modalPaymentAmountInput::placeholder {
+    color: #94a3b8;
+    font-weight: 600;
+    font-size: 1rem;
+  }
+</style>
+
+<div id="collectFeeModalBackdrop" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center" onclick="if(event.target===this) closeCollectFeeModal();">
+  <div id="collectFeeModalDialog" class="bg-card text-card-foreground border border-border rounded-xl shadow-2xl {% if success %}is-success-view{% endif %} animate-in fade-in zoom-in-95 duration-200">
     
     {% if success %}
     <!-- ================= SUCCESS CONFIRMATION VIEW ================= -->
-    <div class="p-6 text-center space-y-5">
+    <div class="p-5 sm:p-6 text-center space-y-4 overflow-y-auto">
       <div class="w-16 h-16 rounded-full bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 flex items-center justify-center mx-auto shadow-inner">
         <i data-lucide="check-circle" class="w-9 h-9"></i>
       </div>
 
       <div>
         <h2 class="text-xl font-bold text-foreground">Payment Recorded Successfully!</h2>
-        <p class="text-xs text-muted-foreground mt-1">Official receipt generated and installment milestone updated.</p>
+        <p class="text-xs text-muted-foreground mt-1">Official receipt generated and student fee ledger updated.</p>
       </div>
+      <script>window.__reloadProfileOnModalClose = true;</script>
 
       <!-- Receipt Summary Card -->
       <div class="bg-muted/40 border border-border rounded-xl p-4 text-left space-y-3">
@@ -29,7 +160,7 @@
           </div>
           <div>
             <span class="text-muted-foreground block text-[11px]">Academic Session</span>
-            <span class="font-semibold text-foreground">{{ current_admission.session.name }} ({{ current_admission.standard }})</span>
+            <span class="font-semibold text-foreground">{% if payment.session %}{{ payment.session.name }}{% else %}{{ current_admission.session.name|default:"—" }}{% endif %}{% if current_admission %} ({{ current_admission.standard }}){% endif %}</span>
           </div>
           <div>
             <span class="text-muted-foreground block text-[11px]">Payment Mode</span>
@@ -40,6 +171,21 @@
             <span class="font-semibold text-foreground">{{ payment.payment_date|date:"d M Y" }}</span>
           </div>
         </div>
+
+        {% if allocations or extra_allocations %}
+        <div class="pt-2 border-t border-border/70 flex flex-wrap gap-1.5">
+          {% for a in allocations %}
+          <span class="inline-block bg-background px-2 py-0.5 rounded text-[11px] font-medium border border-border">
+            {{ a.installment.label }}: <strong class="text-foreground">₹{{ a.allocated_amount|floatformat:0 }}</strong>
+          </span>
+          {% endfor %}
+          {% for ea in extra_allocations %}
+          <span class="inline-block bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded text-[11px] font-medium border" style="border-color: #c7d2fe;">
+            + {{ ea.display_label }}: <strong style="color: #312e81;">₹{{ ea.allocated_amount|floatformat:0 }}</strong>
+          </span>
+          {% endfor %}
+        </div>
+        {% endif %}
 
         <div class="pt-2 border-t border-border flex items-center justify-between">
           <div>
@@ -89,317 +235,482 @@
 
         <button
           type="button"
-          onclick="window.location.href = '{% url 'student_detail' student.id %}?admission_id={{ current_admission.id }}'"
+          onclick="if (typeof window.onCollectFeeDone === 'function') { window.onCollectFeeDone(); } else { window.location.href = '{% url 'student_detail' student.id %}?admission_id={{ current_admission.id }}'; }"
           class="w-full sm:w-auto inline-flex items-center justify-center rounded-lg text-xs font-semibold border border-input bg-background hover:bg-accent text-foreground h-9 px-4 gap-1.5 transition-colors cursor-pointer"
         >
           <i data-lucide="check" class="w-4 h-4"></i>
-          <span>Done & Refresh Profile</span>
+          <span>Done &amp; Refresh</span>
         </button>
       </div>
     </div>
 
     {% else %}
-    <!-- ================= COLLECT FEE FORM VIEW ================= -->
-    <div class="p-4 sm:p-5 border-b border-border flex items-center justify-between sticky top-0 bg-card z-10">
-      <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg bg-emerald-500/10 text-emerald-600 flex items-center justify-center border border-emerald-500/20">
+    <!-- ================= COLLECT FEE FORM VIEW (COMPACT HORIZONTAL) ================= -->
+    <div class="px-4 py-3 border-b border-border flex items-center justify-between bg-card flex-shrink-0">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-8 h-8 rounded-lg bg-emerald-500/10 text-emerald-600 flex items-center justify-center border border-emerald-500/20 flex-shrink-0">
           <i data-lucide="credit-card" class="w-4 h-4"></i>
         </div>
-        <div>
+        <div class="min-w-0">
           <h2 class="text-sm sm:text-base font-bold text-foreground leading-tight">Collect Student Fee</h2>
-          <p class="text-[11px] text-muted-foreground">{{ student.full_name }} • {{ student.student_code }}</p>
+          <p class="text-[11px] text-muted-foreground truncate">{{ student.full_name }} • {{ student.student_code }}</p>
         </div>
       </div>
       <button
         type="button"
         onclick="closeCollectFeeModal()"
-        class="text-muted-foreground hover:text-foreground p-1 rounded-md hover:bg-accent transition-colors cursor-pointer"
+        class="text-muted-foreground hover:text-foreground p-1 rounded-md hover:bg-accent transition-colors cursor-pointer flex-shrink-0"
       >
         <i data-lucide="x" class="w-5 h-5"></i>
       </button>
     </div>
 
-    <div class="p-5 space-y-4 max-h-[calc(88vh-80px)] overflow-y-auto">
-
-      <!-- Multi-Session Switcher Tabs -->
-      {% if all_admissions|length > 1 %}
-      <div class="space-y-1.5">
-        <label class="font-semibold text-[11px] uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-          <i data-lucide="layers" class="w-3.5 h-3.5 text-primary"></i>
-          <span>Select Academic Session</span>
-        </label>
-        <div class="flex flex-wrap gap-1.5 p-1 bg-muted/40 border border-border rounded-lg">
-          {% for adm in all_admissions %}
-          <button
-            type="button"
-            hx-get="{% url 'collect_fee_modal' student.id %}?admission_id={{ adm.id }}"
-            hx-target="#collectFeeModalContainer"
-            hx-swap="innerHTML"
-            class="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs transition-all cursor-pointer {% if adm.is_selected %}bg-primary text-primary-foreground font-semibold shadow-xs{% else %}text-muted-foreground hover:text-foreground hover:bg-background border border-transparent hover:border-border{% endif %}"
-          >
-            <span>{{ adm.session.name }}</span>
-            <span class="text-[10px] opacity-80">({{ adm.standard|default:"—" }})</span>
-            <span class="inline-flex items-center px-1.5 py-0.2 rounded-full text-[10px] font-mono {% if adm.is_selected %}bg-white/20 text-white{% elif adm.adm_pending > 0 %}bg-rose-500/10 text-rose-600 font-semibold{% else %}bg-emerald-500/10 text-emerald-600 font-semibold{% endif %}">
-              {% if adm.adm_pending > 0 %}₹{{ adm.adm_pending|floatformat:0 }}{% else %}Nil{% endif %}
-            </span>
-          </button>
-          {% endfor %}
-        </div>
-      </div>
-      {% endif %}
-
-      <!-- Active Session Identity & Fee Card -->
-      <div class="bg-muted/30 border border-border rounded-xl p-3.5 space-y-2.5">
-        <div class="flex items-center justify-between text-xs">
-          <div class="flex items-center gap-2">
-            <span class="font-bold text-foreground flex items-center gap-1.5">
-              <i data-lucide="calendar" class="w-3.5 h-3.5 text-primary"></i>
-              {{ current_admission.session.name }}
-            </span>
-            <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium border border-border bg-background text-foreground">
-              {{ current_admission.standard|default:"—" }}
-            </span>
-          </div>
-          <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono font-medium border border-border bg-background text-muted-foreground">
-            Roll: {{ current_admission.roll_number|default:"—" }}
+    <!-- Multi-Session Switcher Strip -->
+    {% if all_admissions|length > 1 %}
+    <div class="px-4 py-2 border-b border-border bg-muted/25 flex flex-wrap items-center gap-2 flex-shrink-0">
+      <span class="font-bold text-[10px] uppercase tracking-wider text-muted-foreground flex items-center gap-1 mr-1">
+        <i data-lucide="layers" class="w-3 h-3 text-primary"></i>
+        <span>Session:</span>
+      </span>
+      <div class="flex flex-wrap gap-1.5">
+        {% for adm in all_admissions %}
+        <button
+          type="button"
+          hx-get="{% url 'collect_fee_modal' student.id %}?admission_id={{ adm.id }}"
+          hx-target="#collectFeeModalContainer"
+          hx-swap="innerHTML"
+          class="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] transition-all cursor-pointer {% if adm.is_selected %}bg-primary text-primary-foreground font-semibold shadow-xs{% else %}text-muted-foreground hover:text-foreground bg-background/80 border border-border{% endif %}"
+        >
+          <span>{{ adm.session.name }}</span>
+          <span class="opacity-80">({{ adm.standard|default:"—" }})</span>
+          <span class="inline-flex items-center px-1.5 py-0 rounded-full text-[10px] font-mono {% if adm.is_selected %}bg-white/20 text-white{% elif adm.adm_pending > 0 %}bg-rose-500/10 text-rose-600 font-semibold{% else %}bg-emerald-500/10 text-emerald-600 font-semibold{% endif %}">
+            {% if adm.adm_pending > 0 %}₹{{ adm.adm_pending|floatformat:0 }}{% else %}Nil{% endif %}
           </span>
-        </div>
+        </button>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
 
-        <div class="grid grid-cols-3 gap-2 pt-2 border-t border-border/70 text-center">
-          <div class="bg-background rounded-lg p-2 border border-border">
-            <span class="text-[10px] uppercase tracking-wider text-muted-foreground block font-medium">Agreed Fee</span>
-            <span class="text-xs sm:text-sm font-bold font-mono text-foreground">
-              <span class="font-rupee">₹</span>{{ agreed_fees|floatformat:0 }}
-            </span>
-          </div>
-          <div class="bg-background rounded-lg p-2 border border-border">
-            <span class="text-[10px] uppercase tracking-wider text-muted-foreground block font-medium">Paid Fee</span>
-            <span class="text-xs sm:text-sm font-bold font-mono text-emerald-600">
-              <span class="font-rupee">₹</span>{{ paid_fees|floatformat:0 }}
-            </span>
-          </div>
-          <div class="bg-background rounded-lg p-2 border border-border">
-            <span class="text-[10px] uppercase tracking-wider text-muted-foreground block font-medium">Session Due</span>
-            <span class="text-xs sm:text-sm font-bold font-mono {% if pending_fees > 0 %}text-rose-600{% else %}text-emerald-600{% endif %}">
-              <span class="font-rupee">₹</span>{{ pending_fees|floatformat:0 }}
-            </span>
-          </div>
+    {% if combined_pending <= 0 %}
+    <div id="collectFeeModalBody" class="space-y-3">
+      <!-- Active Session Summary Row -->
+      <div class="bg-muted/30 border border-border rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex items-center gap-2">
+          <span class="font-bold text-foreground">{{ current_admission.session.name }}</span>
+          <span class="px-2 py-0.5 rounded border border-border bg-background text-[11px]">{{ current_admission.standard|default:"—" }}</span>
         </div>
-
-        {% if other_sessions_pending > 0 %}
-        <div class="text-[11px] text-muted-foreground flex items-center gap-1.5 pt-1">
-          <i data-lucide="info" class="w-3.5 h-3.5 text-amber-500 shrink-0"></i>
-          <span>Other session dues: <strong class="text-amber-700 font-mono">₹{{ other_sessions_pending|floatformat:0 }}</strong> (switch session tabs above to pay separately).</span>
+        <div class="flex items-center gap-3 font-mono text-xs">
+          <span>Agreed: <strong>₹{{ agreed_fees|floatformat:0 }}</strong></span>
+          <span class="text-emerald-600">Paid: <strong>₹{{ paid_fees|floatformat:0 }}</strong></span>
+          <span class="text-emerald-600">Due: <strong>₹0</strong></span>
         </div>
-        {% endif %}
       </div>
 
-      <!-- Form Error Alert -->
       {% if form_error %}
-      <div class="bg-destructive/10 border border-destructive/20 text-destructive text-xs rounded-lg p-3 flex items-start gap-2">
+      <div class="bg-destructive/10 border border-destructive/20 text-destructive text-xs rounded-lg p-2.5 flex items-start gap-2">
         <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 mt-0.5"></i>
         <span>{{ form_error }}</span>
       </div>
       {% endif %}
 
-      {% if pending_fees <= 0 %}
-      <!-- NIL DUE NOTICE -->
       <div class="bg-emerald-500/10 border border-emerald-500/20 rounded-xl p-5 text-center space-y-2">
         <div class="w-10 h-10 rounded-full bg-emerald-500/20 text-emerald-600 flex items-center justify-center mx-auto">
           <i data-lucide="check" class="w-5 h-5"></i>
         </div>
-        <h3 class="text-sm font-bold text-foreground">Session Fees 100% Cleared</h3>
+        <h3 class="text-sm font-bold text-foreground">Session Fees &amp; Add-ons 100% Cleared</h3>
         <p class="text-xs text-muted-foreground max-w-sm mx-auto">
-          There are no pending dues for {{ student.full_name }} in <strong>{{ current_admission.session.name }}</strong>.
+          There are no pending dues for {{ student.full_name }} in <strong>{{ current_admission.session.name|default:"this profile" }}</strong>.
         </p>
         {% if other_sessions_pending > 0 %}
-        <p class="text-xs text-amber-600 font-medium pt-2">
-          Note: Other sessions have pending dues. Click the session tab above to collect payments for them.
+        <p class="text-xs text-amber-600 font-medium pt-1">
+          Note: Other sessions have ₹{{ other_sessions_pending|floatformat:0 }} pending dues. Switch session tabs above to collect.
         </p>
         {% endif %}
       </div>
+    </div>
 
-      <div class="flex items-center justify-end pt-2">
+    <div class="px-4 py-2.5 border-t border-border bg-muted/20 flex items-center justify-end flex-shrink-0">
+      <button
+        type="button"
+        onclick="closeCollectFeeModal()"
+        class="inline-flex items-center justify-center rounded-lg text-xs font-medium border border-input bg-background hover:bg-accent h-8 px-4 transition-colors cursor-pointer"
+      >
+        Close
+      </button>
+    </div>
+
+    {% else %}
+
+    <!-- HTMX HORIZONTAL TWO-COLUMN COLLECTION FORM -->
+    <form
+      hx-post="{% url 'collect_fee_modal' student.id %}"
+      hx-target="#collectFeeModalContainer"
+      hx-swap="innerHTML"
+      style="display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0;"
+      id="collectModalPaymentForm"
+      data-tuition-pending="{{ tuition_pending|floatformat:'-2' }}"
+      data-extra-pending="{{ extra_scope_pending|floatformat:'-2' }}"
+      data-combined-pending="{{ combined_pending|floatformat:'-2' }}"
+    >
+      {% csrf_token %}
+      <input type="hidden" name="admission_id" value="{{ current_admission.id|default:'' }}">
+
+      <div id="collectFeeModalBody" class="space-y-3">
+        {% if form_error %}
+        <div class="bg-destructive/10 border border-destructive/20 text-destructive text-xs rounded-lg p-2.5 flex items-start gap-2">
+          <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 mt-0.5"></i>
+          <span>{{ form_error }}</span>
+        </div>
+        {% endif %}
+
+        <div id="collectFeeModalGrid">
+
+          <!-- LEFT COLUMN: Active Session Fee Overview -->
+          <div class="bg-muted/30 border border-border rounded-xl p-3 space-y-2.5">
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <i data-lucide="calendar" class="w-3.5 h-3.5 text-primary flex-shrink-0"></i>
+                <span class="font-bold text-foreground truncate">{{ current_admission.session.name|default:"Session" }}</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-medium border border-border bg-background text-foreground truncate">
+                  {{ current_admission.standard|default:"—" }}
+                </span>
+              </div>
+              <span class="px-1.5 py-0.5 rounded text-[10px] font-mono border border-border bg-background text-muted-foreground flex-shrink-0">
+                Roll: {{ current_admission.roll_number|default:"—" }}
+              </span>
+            </div>
+
+            <div class="grid grid-cols-3 gap-1.5 pt-2 border-t border-border/70 text-center">
+              <div class="bg-background rounded-lg p-2 border border-border">
+                <span class="text-[9.5px] uppercase tracking-wider text-muted-foreground block font-semibold">Agreed</span>
+                <span class="text-xs font-bold font-mono text-foreground">₹{{ agreed_fees|floatformat:0 }}</span>
+              </div>
+              <div class="bg-background rounded-lg p-2 border border-border">
+                <span class="text-[9.5px] uppercase tracking-wider text-muted-foreground block font-semibold">Paid</span>
+                <span class="text-xs font-bold font-mono text-emerald-600">₹{{ paid_fees|floatformat:0 }}</span>
+              </div>
+              <div class="bg-background rounded-lg p-2 border border-border">
+                <span class="text-[9.5px] uppercase tracking-wider text-muted-foreground block font-semibold">Due</span>
+                <span class="text-xs font-bold font-mono {% if pending_fees > 0 %}text-rose-600{% else %}text-emerald-600{% endif %}">₹{{ pending_fees|floatformat:0 }}</span>
+              </div>
+            </div>
+
+            {% if session_extra_total > 0 or extra_scope_pending > 0 %}
+            <div class="space-y-1.5 pt-0.5 text-[11px]">
+              <div class="cf-tuition-chip rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                <span class="font-semibold">Tuition Fee:</span>
+                <span class="font-mono font-bold">Due ₹{{ tuition_pending|floatformat:0 }} <span class="font-normal opacity-75">/ ₹{{ tuition_agreed|floatformat:0 }}</span></span>
+              </div>
+              <div class="cf-extra-chip rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                <span class="font-semibold">Extra Add-ons:</span>
+                <span class="font-mono font-bold">Due ₹{{ extra_scope_pending|floatformat:0 }} <span class="font-normal opacity-75">/ ₹{{ session_extra_total|floatformat:0 }}</span></span>
+              </div>
+            </div>
+            {% endif %}
+
+            {% if other_sessions_pending > 0 %}
+            <div class="text-[11px] text-muted-foreground flex items-start gap-1.5 pt-1 border-t border-border/60">
+              <i data-lucide="info" class="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5"></i>
+              <span>Other sessions due: <strong class="text-amber-700 font-mono">₹{{ other_sessions_pending|floatformat:0 }}</strong> (use top tabs to switch).</span>
+            </div>
+            {% endif %}
+          </div>
+
+          <!-- RIGHT COLUMN: Collection Target + Payment Fields -->
+          <div class="space-y-2.5">
+
+            {% if pending_extra_charges %}
+            <div class="cf-scope-panel">
+              <div class="cf-target-grid">
+                <div class="space-y-1">
+                  <label class="cf-scope-label font-bold text-[10px] uppercase tracking-wider flex items-center gap-1">
+                    <i data-lucide="sliders" class="w-3 h-3"></i>
+                    Collection Target / Fee Head
+                  </label>
+                  <select
+                    name="payment_scope"
+                    id="modalPaymentScopeSelect"
+                    onchange="syncCollectModalScope(true)"
+                    class="w-full rounded-lg border bg-white px-2.5 text-xs font-semibold text-foreground focus:outline-none"
+                    style="height: 32px; border-color: #a5b4fc;"
+                  >
+                    {% if tuition_pending > 0 and extra_scope_pending > 0 %}
+                    <option value="COMBINED" {% if payment_scope == 'COMBINED' %}selected{% endif %}>
+                      Combined (Tuition ₹{{ tuition_pending|floatformat:0 }} + Extra ₹{{ extra_scope_pending|floatformat:0 }} = ₹{{ combined_pending|floatformat:0 }})
+                    </option>
+                    {% endif %}
+                    {% if tuition_pending > 0 %}
+                    <option value="TUITION" {% if payment_scope == 'TUITION' %}selected{% endif %}>
+                      Tuition Installments Only (Due ₹{{ tuition_pending|floatformat:0 }})
+                    </option>
+                    {% endif %}
+                    {% if extra_scope_pending > 0 %}
+                    <option value="EXTRA_CHARGE" {% if payment_scope == 'EXTRA_CHARGE' %}selected{% endif %}>
+                      Extra Charges &amp; Add-ons Only (Due ₹{{ extra_scope_pending|floatformat:0 }})
+                    </option>
+                    {% endif %}
+                  </select>
+                </div>
+
+                <div id="modalExtraChargePickerWrap" class="{% if payment_scope != 'EXTRA_CHARGE' %}hidden {% endif %}space-y-1">
+                  <label class="cf-scope-label font-semibold text-[10px] uppercase tracking-wider">Specific Extra Charge Item</label>
+                  <select
+                    name="extra_charge_id"
+                    id="modalExtraChargeSelect"
+                    onchange="syncCollectModalScope(true)"
+                    class="w-full rounded-lg border bg-white px-2.5 text-xs font-medium text-foreground focus:outline-none"
+                    style="height: 32px; border-color: #a5b4fc;"
+                  >
+                    <option value="" data-balance="{{ extra_scope_pending|floatformat:'-2' }}">
+                      All Pending Extra Charges (FIFO — Total ₹{{ extra_scope_pending|floatformat:0 }})
+                    </option>
+                    {% for ch in pending_extra_charges %}
+                    <option value="{{ ch.id }}" data-balance="{{ ch.balance_remaining|floatformat:'-2' }}" {% if selected_extra_charge_id == ch.id|stringformat:'s' %}selected{% endif %}>
+                      {{ ch.category.name }}{% if ch.title %} - {{ ch.title }}{% endif %} • Due ₹{{ ch.balance_remaining|floatformat:0 }}
+                    </option>
+                    {% endfor %}
+                  </select>
+                </div>
+              </div>
+            </div>
+            {% else %}
+            <input type="hidden" name="payment_scope" value="TUITION">
+            {% endif %}
+
+            <!-- Payment Amount + Presets -->
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between">
+                <label class="font-bold text-xs text-foreground flex items-center gap-1.5">
+                  <i data-lucide="banknote" class="w-3.5 h-3.5 text-emerald-600"></i>
+                  <span>Payment Amount (<span class="font-rupee">₹</span>) <span class="text-rose-500">*</span></span>
+                </label>
+                <span class="text-[11px] text-muted-foreground">
+                  Max Payable: <strong id="modalMaxPayableDisplay" class="text-rose-600 font-mono font-bold">₹{{ combined_pending|floatformat:0 }}</strong>
+                </span>
+              </div>
+
+              <div class="cf-amount-box">
+                <span class="cf-amount-prefix" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M6 3h12"/>
+                    <path d="M6 8h12"/>
+                    <path d="m6 13 8.5 8"/>
+                    <path d="M6 13h3"/>
+                    <path d="M9 13c6.667 0 6.667-10 0-10"/>
+                  </svg>
+                </span>
+                <input
+                  type="number"
+                  name="amount"
+                  id="modalPaymentAmountInput"
+                  min="0.01"
+                  max="{{ combined_pending|floatformat:'-2' }}"
+                  step="0.01"
+                  value="{{ amount_to_pay|floatformat:'-2' }}"
+                  placeholder="Enter amount"
+                  required
+                />
+              </div>
+
+              <div class="flex items-center gap-1.5 pt-0.5 flex-wrap">
+                <span class="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">Quick:</span>
+                <button
+                  type="button"
+                  id="modalFullDuePresetBtn"
+                  onclick="applyModalFullDuePreset()"
+                  class="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 border border-emerald-500/20 transition-colors cursor-pointer"
+                >
+                  Full Due (₹{{ combined_pending|floatformat:"-2" }})
+                </button>
+                <button
+                  type="button"
+                  onclick="document.getElementById('modalPaymentAmountInput').value = '500'"
+                  class="px-2 py-0.5 rounded text-[11px] font-medium bg-muted hover:bg-accent text-foreground border border-border transition-colors cursor-pointer"
+                >
+                  ₹500
+                </button>
+                <button
+                  type="button"
+                  onclick="document.getElementById('modalPaymentAmountInput').value = '5000'"
+                  class="px-2 py-0.5 rounded text-[11px] font-medium bg-muted hover:bg-accent text-foreground border border-border transition-colors cursor-pointer"
+                >
+                  ₹5,000
+                </button>
+                <button
+                  type="button"
+                  onclick="document.getElementById('modalPaymentAmountInput').value = '10000'"
+                  class="px-2 py-0.5 rounded text-[11px] font-medium bg-muted hover:bg-accent text-foreground border border-border transition-colors cursor-pointer"
+                >
+                  ₹10,000
+                </button>
+              </div>
+            </div>
+
+            <!-- Payment Mode & Reference Number -->
+            <div class="cf-subgrid-2">
+              <div class="space-y-1">
+                <label class="font-semibold text-[11px] text-foreground flex items-center gap-1">
+                  <i data-lucide="wallet" class="w-3 h-3 text-primary"></i>
+                  Payment Mode *
+                </label>
+                <select
+                  name="payment_mode"
+                  class="w-full rounded-lg border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+                  style="height: 32px;"
+                  required
+                >
+                  <option value="UPI" selected>UPI / QR Code</option>
+                  <option value="CASH">Cash Payment</option>
+                  <option value="BANK_TRANSFER">Bank Transfer / NEFT</option>
+                  <option value="CHEQUE">Cheque / Demand Draft</option>
+                  <option value="OTHER">Other Mode</option>
+                </select>
+              </div>
+
+              <div class="space-y-1">
+                <label class="font-semibold text-[11px] text-foreground flex items-center gap-1">
+                  <i data-lucide="hash" class="w-3 h-3 text-muted-foreground"></i>
+                  Txn / Reference No.
+                </label>
+                <input
+                  type="text"
+                  name="reference_number"
+                  placeholder="UPI Ref / Cheque No."
+                  class="w-full rounded-lg border border-input bg-background px-2.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+                  style="height: 32px;"
+                />
+              </div>
+            </div>
+
+            <!-- Payment Date & Next Promise Due Date -->
+            <div class="cf-subgrid-2">
+              <div class="space-y-1">
+                <label class="font-semibold text-[11px] text-foreground flex items-center gap-1">
+                  <i data-lucide="calendar" class="w-3 h-3 text-primary"></i>
+                  Payment Date *
+                </label>
+                <input
+                  type="date"
+                  name="payment_date"
+                  id="modalPaymentDateInput"
+                  required
+                  class="w-full rounded-lg border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+                  style="height: 32px;"
+                />
+              </div>
+
+              <div class="space-y-1">
+                <label class="font-semibold text-[11px] text-foreground flex items-center gap-1">
+                  <i data-lucide="clock" class="w-3 h-3 text-amber-500"></i>
+                  Next Promise Due Date
+                </label>
+                <input
+                  type="date"
+                  name="next_due_date"
+                  class="w-full rounded-lg border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+                  style="height: 32px;"
+                />
+              </div>
+            </div>
+
+            <!-- Notes / Remarks -->
+            <div class="space-y-1">
+              <label class="font-semibold text-[11px] text-foreground flex items-center gap-1">
+                <i data-lucide="file-text" class="w-3 h-3 text-muted-foreground"></i>
+                Notes / Remarks (Optional)
+              </label>
+              <input
+                type="text"
+                name="notes"
+                placeholder="e.g. Received via GPay from Father"
+                class="w-full rounded-lg border border-input bg-background px-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+                style="height: 32px;"
+              />
+            </div>
+
+          </div>
+        </div>
+      </div>
+
+      <!-- Pinned Footer Actions -->
+      <div class="px-4 py-2.5 border-t border-border bg-muted/20 flex items-center justify-end gap-2 flex-shrink-0">
         <button
           type="button"
           onclick="closeCollectFeeModal()"
-          class="inline-flex items-center justify-center rounded-lg text-xs font-medium border border-input bg-background hover:bg-accent h-9 px-4 transition-colors cursor-pointer"
+          class="inline-flex items-center justify-center rounded-lg text-xs font-medium border border-input bg-background hover:bg-accent px-4 transition-colors cursor-pointer"
+          style="height: 34px;"
         >
-          Close
+          Cancel
+        </button>
+        <button
+          type="submit"
+          class="inline-flex items-center justify-center rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white px-4 gap-2 transition-colors cursor-pointer shadow-xs"
+          style="height: 34px;"
+        >
+          <i data-lucide="credit-card" class="w-3.5 h-3.5"></i>
+          <span>Record Payment &amp; Generate Receipt</span>
         </button>
       </div>
-
-      {% else %}
-
-      <!-- HTMX COLLECTION FORM -->
-      <form
-        hx-post="{% url 'collect_fee_modal' student.id %}"
-        hx-target="#collectFeeModalContainer"
-        hx-swap="innerHTML"
-        class="space-y-4"
-      >
-        {% csrf_token %}
-        <input type="hidden" name="admission_id" value="{{ current_admission.id }}">
-
-        <!-- Payment Amount -->
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between">
-            <label class="font-semibold text-xs text-foreground flex items-center gap-1.5">
-              <i data-lucide="banknote" class="w-3.5 h-3.5 text-emerald-600"></i>
-              Payment Amount (<span class="font-rupee">₹</span>) *
-            </label>
-            <span class="text-[11px] text-muted-foreground">
-              Max Payable: <strong class="text-rose-600 font-mono"><span class="font-rupee">₹</span>{{ pending_fees|floatformat:0 }}</strong>
-            </span>
-          </div>
-
-          <div class="relative">
-            <span class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground font-bold font-rupee text-base pointer-events-none">₹</span>
-            <input
-              type="number"
-              name="amount"
-              id="modalPaymentAmountInput"
-              min="0.01"
-              max="{{ pending_fees|floatformat:'-2' }}"
-              step="0.01"
-              value="{{ amount_to_pay|floatformat:'-2' }}"
-              placeholder="Enter amount"
-              required
-              class="w-full h-10 rounded-lg border border-input bg-background pl-8 pr-3 text-base font-bold font-mono text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
-            />
-          </div>
-
-          <!-- Quick Amount Presets -->
-          <div class="flex items-center gap-1.5 pt-1">
-            <span class="text-[10px] text-muted-foreground font-medium uppercase tracking-wider">Quick:</span>
-            <button
-              type="button"
-              onclick="document.getElementById('modalPaymentAmountInput').value = '{{ pending_fees|floatformat:'-2' }}'"
-              class="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 border border-emerald-500/20 transition-colors cursor-pointer"
-            >
-              Full Due (₹{{ pending_fees|floatformat:"-2" }})
-            </button>
-            <button
-              type="button"
-              onclick="document.getElementById('modalPaymentAmountInput').value = '5000'"
-              class="px-2 py-0.5 rounded text-[11px] font-medium bg-muted hover:bg-accent text-foreground border border-border transition-colors cursor-pointer"
-            >
-              ₹5,000
-            </button>
-            <button
-              type="button"
-              onclick="document.getElementById('modalPaymentAmountInput').value = '10000'"
-              class="px-2 py-0.5 rounded text-[11px] font-medium bg-muted hover:bg-accent text-foreground border border-border transition-colors cursor-pointer"
-            >
-              ₹10,000
-            </button>
-          </div>
-        </div>
-
-        <!-- Payment Mode & Reference Number -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div class="space-y-1.5">
-            <label class="font-semibold text-xs text-foreground flex items-center gap-1">
-              <i data-lucide="wallet" class="w-3.5 h-3.5 text-primary"></i>
-              Payment Mode *
-            </label>
-            <select
-              name="payment_mode"
-              class="w-full h-9 rounded-lg border border-input bg-background px-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
-              required
-            >
-              <option value="UPI" selected>UPI / QR Code</option>
-              <option value="CASH">Cash Payment</option>
-              <option value="BANK_TRANSFER">Bank Transfer / NEFT</option>
-              <option value="CHEQUE">Cheque / Demand Draft</option>
-              <option value="OTHER">Other Mode</option>
-            </select>
-          </div>
-
-          <div class="space-y-1.5">
-            <label class="font-semibold text-xs text-foreground flex items-center gap-1">
-              <i data-lucide="hash" class="w-3.5 h-3.5 text-muted-foreground"></i>
-              Txn / Reference No.
-            </label>
-            <input
-              type="text"
-              name="reference_number"
-              placeholder="UPI Ref / Cheque No."
-              class="w-full h-9 rounded-lg border border-input bg-background px-3 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
-            />
-          </div>
-        </div>
-
-        <!-- Payment Date & Next Milestone Due Date -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div class="space-y-1.5">
-            <label class="font-semibold text-xs text-foreground flex items-center gap-1">
-              <i data-lucide="calendar" class="w-3.5 h-3.5 text-primary"></i>
-              Payment Date *
-            </label>
-            <input
-              type="date"
-              name="payment_date"
-              id="modalPaymentDateInput"
-              required
-              class="w-full h-9 rounded-lg border border-input bg-background px-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
-            />
-          </div>
-
-          <div class="space-y-1.5">
-            <label class="font-semibold text-xs text-foreground flex items-center gap-1">
-              <i data-lucide="clock" class="w-3.5 h-3.5 text-amber-500"></i>
-              Next Promise Due Date
-            </label>
-            <input
-              type="date"
-              name="next_due_date"
-              class="w-full h-9 rounded-lg border border-input bg-background px-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
-            />
-          </div>
-        </div>
-
-        <!-- Notes / Remarks -->
-        <div class="space-y-1.5">
-          <label class="font-semibold text-xs text-foreground flex items-center gap-1">
-            <i data-lucide="file-text" class="w-3.5 h-3.5 text-muted-foreground"></i>
-            Notes / Remarks (Optional)
-          </label>
-          <input
-            type="text"
-            name="notes"
-            placeholder="e.g. Received via GPay from Father"
-            class="w-full h-9 rounded-lg border border-input bg-background px-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
-          />
-        </div>
-
-        <!-- Footer Actions -->
-        <div class="flex items-center justify-end gap-2 pt-3 border-t border-border">
-          <button
-            type="button"
-            onclick="closeCollectFeeModal()"
-            class="inline-flex items-center justify-center rounded-lg text-xs font-medium border border-input bg-background hover:bg-accent h-9 px-4 transition-colors cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            class="inline-flex items-center justify-center rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white h-9 px-4 gap-2 transition-colors cursor-pointer shadow-xs"
-          >
-            <i data-lucide="credit-card" class="w-4 h-4"></i>
-            <span>Record Payment & Generate Receipt</span>
-          </button>
-        </div>
-      </form>
-      {% endif %}
-
-    </div>
+    </form>
+    {% endif %}
     {% endif %}
 
   </div>
 </div>
 
 <script>
+  function _getModalActiveMaxPayable() {
+    const form = document.getElementById('collectModalPaymentForm');
+    if (!form) return 0;
+    const scopeSel = document.getElementById('modalPaymentScopeSelect');
+    const scope = scopeSel ? scopeSel.value : 'TUITION';
+    if (scope === 'TUITION') {
+      return Number(form.dataset.tuitionPending || 0);
+    }
+    if (scope === 'EXTRA_CHARGE') {
+      const chSel = document.getElementById('modalExtraChargeSelect');
+      if (chSel && chSel.selectedOptions && chSel.selectedOptions[0]) {
+        return Number(chSel.selectedOptions[0].dataset.balance || form.dataset.extraPending || 0);
+      }
+      return Number(form.dataset.extraPending || 0);
+    }
+    return Number(form.dataset.combinedPending || 0);
+  }
+
+  function syncCollectModalScope(updateAmountInput) {
+    const scopeSel = document.getElementById('modalPaymentScopeSelect');
+    const chWrap = document.getElementById('modalExtraChargePickerWrap');
+    if (scopeSel && chWrap) {
+      const isExtra = scopeSel.value === 'EXTRA_CHARGE';
+      chWrap.classList.toggle('hidden', !isExtra);
+    }
+    const maxPayable = _getModalActiveMaxPayable();
+    const maxStr = Number.isInteger(maxPayable) ? String(maxPayable) : maxPayable.toFixed(2);
+    const maxDisplay = document.getElementById('modalMaxPayableDisplay');
+    const presetBtn = document.getElementById('modalFullDuePresetBtn');
+    const amtInput = document.getElementById('modalPaymentAmountInput');
+    if (maxDisplay) {
+      maxDisplay.innerHTML = `<span class="font-rupee">₹</span>${Math.round(maxPayable).toLocaleString('en-IN')}`;
+    }
+    if (presetBtn) {
+      presetBtn.textContent = `Full Due (₹${maxStr})`;
+    }
+    if (amtInput) {
+      amtInput.max = maxStr;
+      if (updateAmountInput && maxPayable > 0) {
+        amtInput.value = maxStr;
+      }
+    }
+  }
+
+  function applyModalFullDuePreset() {
+    const amtInput = document.getElementById('modalPaymentAmountInput');
+    if (!amtInput) return;
+    const maxPayable = _getModalActiveMaxPayable();
+    amtInput.value = Number.isInteger(maxPayable) ? String(maxPayable) : maxPayable.toFixed(2);
+  }
+
   (function() {
     const _now = new Date();
     const today = typeof window.getLocalDateISO === 'function'
@@ -409,6 +720,7 @@
     if (dateInput && !dateInput.value) {
       dateInput.value = today;
     }
+    syncCollectModalScope(false);
     if (window.lucide) {
       lucide.createIcons();
     }

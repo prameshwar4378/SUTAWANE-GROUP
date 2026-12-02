@@ -45,6 +45,16 @@
           </a>
         </th>
         <th class="py-3 px-3 text-center text-xs font-semibold whitespace-nowrap col-session hidden md:table-cell">Session</th>
+        <th class="py-3 px-3 text-left text-xs font-semibold whitespace-nowrap col-feeHead">
+          <a href="?{% for k, v in filters.items %}{% if k != 'sort' and k != 'direction' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}sort=feeHead&direction={% if filters.sort == 'feeHead' and filters.direction == 'asc' %}desc{% else %}asc{% endif %}" class="flex items-center gap-1 hover:text-amber-300 transition-colors">
+            <span>{% if filters.view_mode == 'COMBINED' %}Fee Breakdown{% else %}Fee Head / Item{% endif %}</span>
+            {% if filters.sort == 'feeHead' %}
+              {% if filters.direction == 'asc' %}<i data-lucide="arrow-up" class="w-3.5 h-3.5 text-amber-300"></i>{% else %}<i data-lucide="arrow-down" class="w-3.5 h-3.5 text-amber-300"></i>{% endif %}
+            {% else %}
+              <i data-lucide="arrow-up-down" class="w-3.5 h-3.5 text-white/50"></i>
+            {% endif %}
+          </a>
+        </th>
         <th class="py-3 px-3 text-center text-xs font-semibold whitespace-nowrap col-dueDate">
           <a href="?{% for k, v in filters.items %}{% if k != 'sort' and k != 'direction' and v %}{{ k|urlencode }}={{ v|urlencode }}&{% endif %}{% endfor %}sort=dueDate&direction={% if filters.sort == 'dueDate' and filters.direction == 'asc' %}desc{% else %}asc{% endif %}" class="flex items-center justify-center gap-1 hover:text-amber-300 transition-colors">
             <span>Due Date</span>
@@ -112,15 +122,43 @@
           {{ d.session_name }}
         </td>
 
+        <!-- Fee Head / Breakdown -->
+        <td class="py-3 px-3 text-xs col-feeHead">
+          {% if d.due_type == 'COMBINED' %}
+            <span class="inline-block px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-700 border border-indigo-500/20 text-[10px] font-bold">Combined Due</span>
+            <div class="text-[11px] font-mono text-foreground mt-0.5">
+              {% if d.tuition_part_balance > 0 %}T: ₹{{ d.tuition_part_balance|floatformat:0|intcomma }}{% endif %}
+              {% if d.tuition_part_balance > 0 and d.extra_part_balance > 0 %} + {% endif %}
+              {% if d.extra_part_balance > 0 %}<span class="text-violet-700 font-semibold">E: ₹{{ d.extra_part_balance|floatformat:0|intcomma }}</span>{% endif %}
+              {% if d.prior_part_balance > 0 %} + <span class="text-amber-700 font-semibold">P: ₹{{ d.prior_part_balance|floatformat:0|intcomma }}</span>{% endif %}
+            </div>
+            {% if d.extra_items_summary %}
+            <div class="text-[10px] text-muted-foreground truncate max-w-[190px]" title="{{ d.extra_items_summary }}">{{ d.extra_items_summary }}</div>
+            {% endif %}
+          {% elif d.due_type == 'EXTRA_CHARGE' %}
+            <span class="inline-block px-2 py-0.5 rounded bg-violet-500/10 text-violet-700 border border-violet-500/20 text-[10px] font-bold">Extra Add-on</span>
+            {% if d.label %}
+            <div class="text-[11px] font-medium text-foreground mt-0.5">{{ d.label }}</div>
+            {% endif %}
+          {% elif d.due_type == 'PREVIOUS_DUE' %}
+            <span class="inline-block px-2 py-0.5 rounded bg-amber-500/10 text-amber-700 border border-amber-500/20 text-[10px] font-bold">Prior Session</span>
+            {% if d.label %}
+            <div class="text-[11px] font-medium text-foreground mt-0.5">{{ d.label }}</div>
+            {% endif %}
+          {% else %}
+            <span class="inline-block px-2 py-0.5 rounded bg-blue-500/10 text-blue-700 border border-blue-500/20 text-[10px] font-bold">Tuition Fee</span>
+            {% if d.label %}
+            <div class="text-[11px] font-medium text-foreground mt-0.5">{{ d.label }}</div>
+            {% endif %}
+          {% endif %}
+        </td>
+
         <!-- Due Date -->
         <td class="py-3 px-3 text-xs text-muted-foreground whitespace-nowrap text-center col-dueDate">
           {% if d.due_date %}
             <span class="font-medium {% if d.status == 'OVERDUE' %}text-rose-600 font-bold{% elif d.status == 'DUE' %}text-amber-600 font-bold{% endif %}">
               {{ d.due_date_formatted }}
             </span>
-            {% if d.label %}
-            <span class="block text-[10px] text-muted-foreground font-mono">{{ d.label }}</span>
-            {% endif %}
             {% if d.status == 'OVERDUE' and d.days_overdue > 0 %}
             <span class="block text-[10px] text-rose-500 font-mono font-bold">({{ d.days_overdue }}d overdue)</span>
             {% endif %}
@@ -163,7 +201,8 @@
         <!-- Actions Toolbar -->
         <td class="py-3 px-4 text-right whitespace-nowrap pr-4 col-actions cursor-default">
           <div class="flex items-center justify-end gap-1.5">
-            <!-- Edit Due Date Button -->
+            <!-- Edit Due Date Button (Tuition Installments Only) -->
+            {% if d.due_type == 'TUITION' and d.items_count|default:1 == 1 %}
             <button
               type="button"
               onclick="openDueDateModal('{{ d.installment_id }}', '{{ d.student_name|escapejs }}', '{{ d.roll_number|escapejs }}', '{{ d.standard|escapejs }}', '{{ d.balance_remaining }}', '{{ d.due_date_str }}')"
@@ -173,6 +212,7 @@
               <i data-lucide="calendar" class="w-3.5 h-3.5 mr-1"></i>
               <span class="hidden md:inline">Due Date</span>
             </button>
+            {% endif %}
 
             <!-- WhatsApp Fee Reminder Button -->
             {% if d.whatsapp_url %}
@@ -190,23 +230,35 @@
             {% endif %}
             {% endif %}
 
-            <!-- Collect Fees Direct Action -->
+            <!-- Collect Fees Direct Action (Popup Modal with Clean Fallback URL) -->
             {% if is_developer or is_class_owner or user_permissions.can_collect_fees %}
-            <a
-              href="{% url 'fee_collect' %}?tab=collect&student_id={{ d.student_id }}&admission_id={{ d.admission_id }}&amount={{ d.balance_remaining|floatformat:0 }}"
-              title="Collect Fee for {{ d.student_name }}"
-              class="inline-flex items-center justify-center rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white h-7 px-2.5 transition-colors cursor-pointer shadow-xs"
-            >
-              <i data-lucide="credit-card" class="w-3.5 h-3.5 mr-1"></i>
-              <span>Collect</span>
-            </a>
+              {% if d.collect_scope == 'PREVIOUS_DUE' and d.previous_due_id %}
+              <a
+                href="{% url 'fee_collect' %}?tab=collect&student_id={{ d.student_id }}&previous_due_id={{ d.previous_due_id }}&amount={{ d.balance_remaining|floatformat:0 }}"
+                title="Collect Prior Dues for {{ d.student_name }}"
+                class="inline-flex items-center justify-center rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white h-7 px-2.5 transition-colors cursor-pointer shadow-xs"
+              >
+                <i data-lucide="credit-card" class="w-3.5 h-3.5 mr-1"></i>
+                <span>Collect</span>
+              </a>
+              {% else %}
+              <a
+                href="{% url 'fee_collect' %}?tab=collect&student_id={{ d.student_id }}&admission_id={{ d.admission_id }}&scope={{ d.collect_scope|default:'COMBINED' }}{% if d.extra_charge_id %}&extra_charge_id={{ d.extra_charge_id }}{% endif %}&amount={{ d.balance_remaining|floatformat:0 }}"
+                onclick="if (!event.ctrlKey && !event.metaKey && !event.shiftKey) { event.preventDefault(); openDuesCollectModal('{{ d.student_id }}', '{{ d.admission_id|default:'' }}', '{{ d.balance_remaining|floatformat:0 }}', '{{ d.collect_scope|default:'COMBINED' }}', '{{ d.extra_charge_id|default:'' }}'); }"
+                title="Collect Fee for {{ d.student_name }}"
+                class="inline-flex items-center justify-center rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white h-7 px-2.5 transition-colors cursor-pointer shadow-xs"
+              >
+                <i data-lucide="credit-card" class="w-3.5 h-3.5 mr-1"></i>
+                <span>Collect</span>
+              </a>
+              {% endif %}
             {% endif %}
           </div>
         </td>
       </tr>
       {% empty %}
       <tr>
-        <td colspan="13" class="py-16 text-center">
+        <td colspan="14" class="py-16 text-center">
           <div class="max-w-sm mx-auto space-y-2">
             <i data-lucide="check-circle-2" class="w-12 h-12 text-emerald-600 mx-auto opacity-50"></i>
             <p class="text-sm font-semibold text-emerald-600">No student dues pending in this filter view!</p>

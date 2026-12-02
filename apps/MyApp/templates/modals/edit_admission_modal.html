@@ -100,7 +100,7 @@
         <div class="grid grid-cols-3 gap-2 text-center text-xs pt-1">
           <div class="p-2 rounded-lg bg-background border border-border">
             <span class="text-[10px] text-muted-foreground block">Agreed Fees</span>
-            <span class="font-black text-sm text-foreground">₹{{ fee_plan.net_payable|default:fee_plan.total_fees|floatformat:0 }}</span>
+            <span class="font-black text-sm text-foreground">₹{% if fee_plan and fee_plan.net_payable is not None %}{{ fee_plan.net_payable|floatformat:"-2" }}{% elif fee_plan %}{{ fee_plan.total_fees|floatformat:"-2" }}{% else %}0{% endif %}</span>
           </div>
           <div class="p-2 rounded-lg bg-emerald-50/50 border border-emerald-200/60 dark:bg-emerald-950/20">
             <span class="text-[10px] text-emerald-700 dark:text-emerald-400 block">Already Paid</span>
@@ -181,8 +181,8 @@
                 {{ c.name }}
               </option>
               {% endfor %}
-              <!-- Fallback if standard is not in courses -->
-              {% if admission.standard %}
+              <!-- Fallback if standard is not in active courses -->
+              {% if admission.standard and not standard_in_courses %}
               <option value="{{ admission.standard }}" selected>{{ admission.standard }} (Current)</option>
               {% endif %}
             </select>
@@ -240,9 +240,9 @@
               <input
                 type="number"
                 name="total_fees"
-                value="{{ fee_plan.net_payable|default:fee_plan.total_fees|floatformat:0 }}"
-                min="{{ already_paid|floatformat:0 }}"
-                step="1"
+                value="{% if fee_plan and fee_plan.net_payable is not None %}{{ fee_plan.net_payable|floatformat:"-2" }}{% elif fee_plan %}{{ fee_plan.total_fees|floatformat:"-2" }}{% else %}0{% endif %}"
+                min="{{ already_paid|floatformat:"-2" }}"
+                step="0.01"
                 class="w-full h-9 pl-7 pr-3 rounded-xl border border-input bg-background text-xs font-black text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
                 required
               />
@@ -299,7 +299,10 @@
             <p class="text-[11px] sm:text-xs mt-1 text-rose-700 dark:text-rose-300">
               Are you sure you want to delete the enrollment for <strong>{{ admission.session.name }} ({{ admission.standard }})</strong>?
               {% if payments_count > 0 %}
-              <br/><span class="font-bold">⚠️ Warning:</span> {{ payments_count }} fee payment receipt(s) totaling ₹{{ already_paid|floatformat:0 }} are linked to this session and will also be permanently removed.
+              <br/><span class="font-bold">⚠️ Financial Protection Active:</span> {{ payments_count }} active fee payment receipt(s) totaling ₹{{ already_paid|floatformat:0 }} are linked to this session. You must refund/void receipts before deletion is permitted.
+              {% endif %}
+              {% if extra_charges_count > 0 %}
+              <br/><span class="font-bold">⚠️ Extra Charges Linked:</span> {{ extra_charges_count }} Extra Charge(s) are linked to this session and must be removed or reassigned before deletion.
               {% endif %}
               <br/>This action cannot be undone.
             </p>

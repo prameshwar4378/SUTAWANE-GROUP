@@ -76,10 +76,13 @@ def export_payments_to_excel(payments_list, meta=None):
     )
     totals_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
 
+    report_head = str(meta.get('head') or 'ALL').upper()
+    head_label = meta.get('head_label') or 'All Fee Heads (Tuition + Extra)'
+
     headers = [
         '#', 'Receipt No.', 'Payment Date', 'Student Name', 'Roll No.', 'Class / Course',
-        'Campus Branch', 'Academic Session', 'Payment Mode', 'Received By',
-        'Amount Collected (Rs.)', 'Receipt Status', 'Notes / Remarks'
+        'Campus Branch', 'Academic Session', 'Fee Head & Details', 'Payment Mode', 'Received By',
+        'Amount Collected (Rs.)', 'Tuition Part (Rs.)', 'Extra Add-ons (Rs.)', 'Receipt Status', 'Notes / Remarks'
     ]
 
     def populate_sheet(ws, sheet_title, records, filter_label):
@@ -100,7 +103,7 @@ def export_payments_to_excel(payments_list, meta=None):
         ws.row_dimensions[1].height = 28
 
         ws.merge_cells(f"A2:{max_col_letter}2")
-        ws["A2"] = f"Scope: {filter_label} | Generated on: {now_str} | Total Receipts: {len(records)}"
+        ws["A2"] = f"Scope: {filter_label} | Head: {head_label} | Generated on: {now_str} | Total Receipts: {len(records)}"
         ws["A2"].font = meta_font
         ws["A2"].alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[2].height = 18
@@ -118,13 +121,36 @@ def export_payments_to_excel(payments_list, meta=None):
         # Data Rows
         cur_row = 5
         tot_amount = 0.0
+        tot_tui = 0.0
+        tot_ext = 0.0
         active_count = 0
         void_count = 0
 
         for idx, p in enumerate(records, 1):
-            amt = float(p.total_amount or 0.0)
+            full_amt = float(p.total_amount or 0.0)
+            ext_amt = float(getattr(p, 'report_extra_amount', None) if getattr(p, 'report_extra_amount', None) is not None else (getattr(p, 'extra_charge_amount', 0.0) or 0.0))
+            tui_amt = float(getattr(p, 'report_tuition_amount', None) if getattr(p, 'report_tuition_amount', None) is not None else max(0.0, full_amt - ext_amt))
+            eff_amt = float(getattr(p, 'report_effective_amount', None) if getattr(p, 'report_effective_amount', None) is not None else (
+                tui_amt if report_head == 'TUITION' else (ext_amt if report_head == 'EXTRA' else full_amt)
+            ))
+            eff_tui = tui_amt if report_head != 'EXTRA' else 0.0
+            eff_ext = ext_amt if report_head != 'TUITION' else 0.0
+
+            p_head = getattr(p, 'report_head_label', None)
+            if not p_head:
+                if ext_amt > 0 and tui_amt > 0:
+                    p_head = 'Combined (Tuition + Extra)'
+                elif ext_amt > 0:
+                    p_head = 'Extra Add-on'
+                else:
+                    p_head = 'Tuition Fee'
+            extra_items = getattr(p, 'report_extra_items', '') or ''
+            p_head_disp = f"{p_head} ({extra_items})" if extra_items else p_head
+
             if not p.is_reversed:
-                tot_amount += amt
+                tot_amount += eff_amt
+                tot_tui += eff_tui
+                tot_ext += eff_ext
                 active_count += 1
             else:
                 void_count += 1
@@ -145,9 +171,12 @@ def export_payments_to_excel(payments_list, meta=None):
                 std_name,
                 b_name,
                 s_name,
+                p_head_disp,
                 p.payment_mode,
                 p.received_by_display,
-                amt,
+                eff_amt,
+                eff_tui,
+                eff_ext,
                 status_text,
                 p.notes or ''
             ]
@@ -159,42 +188,46 @@ def export_payments_to_excel(payments_list, meta=None):
                 cell.border = thin_border
                 cell.alignment = Alignment(vertical="center")
 
-                if col_idx in (1, 3, 5, 9, 12):
+                if col_idx in (1, 3, 5, 10, 15):
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif col_idx == 11:
+                elif col_idx == 12:
                     cell.alignment = Alignment(horizontal="right", vertical="center")
                     cell.number_format = '₹#,##0.00'
                     cell.font = paid_font if not p.is_reversed else void_font
+                elif col_idx in (13, 14):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = '₹#,##0.00'
 
-                if col_idx == 12:
+                if col_idx == 15:
                     cell.font = void_font if p.is_reversed else paid_font
 
             cur_row += 1
 
         # Totals Row
         ws.row_dimensions[cur_row].height = 24
-        ws.merge_cells(f"A{cur_row}:J{cur_row}")
+        ws.merge_cells(f"A{cur_row}:K{cur_row}")
         t_label = ws.cell(row=cur_row, column=1, value=f"CONSOLIDATED NET COLLECTIONS ({active_count} Active Receipts, {void_count} Voided)")
         t_label.font = totals_bold
         t_label.alignment = Alignment(horizontal="right", vertical="center")
         t_label.fill = totals_fill
 
-        for c in range(1, 11):
+        for c in range(1, 12):
             cell = ws.cell(row=cur_row, column=c)
             cell.border = totals_border
             cell.fill = totals_fill
 
-        t_amt_cell = ws.cell(row=cur_row, column=11, value=tot_amount)
-        t_amt_cell.font = totals_paid
-        t_amt_cell.border = totals_border
-        t_amt_cell.fill = totals_fill
-        t_amt_cell.number_format = '₹#,##0.00'
-        t_amt_cell.alignment = Alignment(horizontal="right", vertical="center")
+        for t_col, t_val, t_fnt in ((12, tot_amount, totals_paid), (13, tot_tui, totals_bold), (14, tot_ext, totals_bold)):
+            t_amt_cell = ws.cell(row=cur_row, column=t_col, value=t_val)
+            t_amt_cell.font = t_fnt
+            t_amt_cell.border = totals_border
+            t_amt_cell.fill = totals_fill
+            t_amt_cell.number_format = '₹#,##0.00'
+            t_amt_cell.alignment = Alignment(horizontal="right", vertical="center")
 
-        ws.cell(row=cur_row, column=12).border = totals_border
-        ws.cell(row=cur_row, column=12).fill = totals_fill
-        ws.cell(row=cur_row, column=13).border = totals_border
-        ws.cell(row=cur_row, column=13).fill = totals_fill
+        ws.cell(row=cur_row, column=15).border = totals_border
+        ws.cell(row=cur_row, column=15).fill = totals_fill
+        ws.cell(row=cur_row, column=16).border = totals_border
+        ws.cell(row=cur_row, column=16).fill = totals_fill
 
         # Auto-fit Column Widths
         for col in ws.columns:
@@ -337,7 +370,20 @@ def export_payments_to_pdf(payments_list, meta=None):
         alignment=1,
     )
 
-    tot_collected = sum(p.total_amount for p in payments_list if not p.is_reversed)
+    report_head = str(meta.get('head') or 'ALL').upper()
+    head_label = meta.get('head_label') or 'All Fee Heads (Tuition + Extra)'
+
+    tot_collected = 0.0
+    for p in payments_list:
+        if not p.is_reversed:
+            full_a = float(p.total_amount or 0.0)
+            ext_a = float(getattr(p, 'report_extra_amount', None) if getattr(p, 'report_extra_amount', None) is not None else (getattr(p, 'extra_charge_amount', 0.0) or 0.0))
+            tui_a = float(getattr(p, 'report_tuition_amount', None) if getattr(p, 'report_tuition_amount', None) is not None else max(0.0, full_a - ext_a))
+            eff_a = float(getattr(p, 'report_effective_amount', None) if getattr(p, 'report_effective_amount', None) is not None else (
+                tui_a if report_head == 'TUITION' else (ext_a if report_head == 'EXTRA' else full_a)
+            ))
+            tot_collected += eff_a
+
     total_receipts = len(payments_list)
     voided_receipts = sum(1 for p in payments_list if p.is_reversed)
 
@@ -347,6 +393,7 @@ def export_payments_to_pdf(payments_list, meta=None):
         meta={
             'branch_name': branch_name,
             'session_name': session_name,
+            'date_str': f"{timezone.localtime().strftime('%d %b %Y, %I:%M %p')} | {head_label}",
             'branch_logo': meta.get('branch_logo'),
             'records_count': total_receipts,
         },
@@ -355,8 +402,8 @@ def export_payments_to_pdf(payments_list, meta=None):
     )
 
     # 2. Table Headers & Column Widths (Total: 802pt)
-    # Col Widths: #=20, Receipt=105, Date=55, Student=125, Roll=50, Class=75, Branch=75, Mode=50, ReceivedBy=90, Amount=85, Status=72
-    col_widths = [20, 105, 55, 125, 50, 75, 75, 50, 90, 85, 72]
+    # Col Widths: [18, 92, 50, 108, 44, 65, 65, 92, 44, 82, 82, 60] = 802
+    col_widths = [18, 92, 50, 108, 44, 65, 65, 92, 44, 82, 82, 60]
 
     table_data = [[
         Paragraph("#", hdr_style),
@@ -365,7 +412,8 @@ def export_payments_to_pdf(payments_list, meta=None):
         Paragraph("Student Name", hdr_style),
         Paragraph("Roll No.", hdr_style),
         Paragraph("Class / Course", hdr_style),
-        Paragraph("Campus Branch", hdr_style),
+        Paragraph("Branch", hdr_style),
+        Paragraph("Fee Head", hdr_style),
         Paragraph("Mode", hdr_style),
         Paragraph("Received By", hdr_style),
         Paragraph("Amount (Rs.)", hdr_right_style),
@@ -373,7 +421,23 @@ def export_payments_to_pdf(payments_list, meta=None):
     ]]
 
     for idx, p in enumerate(payments_list, 1):
-        amt = float(p.total_amount or 0.0)
+        full_amt = float(p.total_amount or 0.0)
+        ext_amt = float(getattr(p, 'report_extra_amount', None) if getattr(p, 'report_extra_amount', None) is not None else (getattr(p, 'extra_charge_amount', 0.0) or 0.0))
+        tui_amt = float(getattr(p, 'report_tuition_amount', None) if getattr(p, 'report_tuition_amount', None) is not None else max(0.0, full_amt - ext_amt))
+        amt = float(getattr(p, 'report_effective_amount', None) if getattr(p, 'report_effective_amount', None) is not None else (
+            tui_amt if report_head == 'TUITION' else (ext_amt if report_head == 'EXTRA' else full_amt)
+        ))
+        p_head = getattr(p, 'report_head_label', None)
+        if not p_head:
+            if ext_amt > 0 and tui_amt > 0:
+                p_head = 'Tuition + Extra'
+            elif ext_amt > 0:
+                p_head = 'Extra Add-on'
+            else:
+                p_head = 'Tuition Fee'
+        extra_items = getattr(p, 'report_extra_items', '') or ''
+        p_head_disp = f"{p_head} ({extra_items})" if extra_items else p_head
+
         roll_no = p.admission.roll_number if p.admission and p.admission.roll_number else (p.student.student_code or '')
         std_name = p.admission.standard if p.admission and p.admission.standard else 'General'
         b_name = p.branch.name if p.branch else 'Main Campus'
@@ -389,6 +453,7 @@ def export_payments_to_pdf(payments_list, meta=None):
             Paragraph(safe_xml_text(roll_no), cell_center),
             Paragraph(safe_xml_text(std_name), cell_normal),
             Paragraph(safe_xml_text(b_name), cell_normal),
+            Paragraph(safe_xml_text(p_head_disp), cell_normal),
             Paragraph(safe_xml_text(p.payment_mode), cell_center),
             Paragraph(safe_xml_text(p.received_by_display, 'Staff'), cell_normal),
             amt_par,
@@ -398,7 +463,7 @@ def export_payments_to_pdf(payments_list, meta=None):
     # Totals Row
     table_data.append([
         Paragraph(f"<b>TOTALS: {total_receipts} Receipts ({voided_receipts} Voided)</b>", cell_bold),
-        "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "",
         Paragraph("<b>NET:</b>", cell_right),
         Paragraph(f"<b>{format_currency_inr(tot_collected)}</b>", cell_paid),
         "",
@@ -415,7 +480,7 @@ def export_payments_to_pdf(payments_list, meta=None):
         ('RIGHTPADDING', (0, 0), (-1, -1), 4),
         ('GRID', (0, 0), (-1, -2), 0.5, colors.HexColor(COLOR_BORDER)),
         ('LINEBELOW', (0, 0), (-1, 0), 1, colors.HexColor(COLOR_NAVY_PRIMARY)),
-        ('SPAN', (0, -1), (7, -1)),
+        ('SPAN', (0, -1), (8, -1)),
         ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor(COLOR_BG_TOTALS)),
         ('LINEABOVE', (0, -1), (-1, -1), 1, colors.HexColor(COLOR_NAVY_PRIMARY)),
         ('LINEBELOW', (0, -1), (-1, -1), 1.5, colors.HexColor(COLOR_NAVY_PRIMARY)),

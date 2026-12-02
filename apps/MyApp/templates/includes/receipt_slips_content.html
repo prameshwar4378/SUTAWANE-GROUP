@@ -52,11 +52,23 @@
         </tr>
       </thead>
       <tbody>
-        {% if allocations %}
+        {% if allocations or extra_allocations %}
         {% for a in allocations %}
         <tr>
           <td style="padding: 2.5px 0;">{{ a.installment.label|default:"Fee Installment" }}</td>
           <td style="text-align: right; padding: 2.5px 0; font-weight: bold;">₹{{ a.allocated_amount|floatformat:0 }}</td>
+        </tr>
+        {% endfor %}
+        {% if not allocations and payment.tuition_amount > 0 %}
+        <tr>
+          <td style="padding: 2.5px 0;">Tuition &amp; Coaching Fee</td>
+          <td style="text-align: right; padding: 2.5px 0; font-weight: bold;">₹{{ payment.tuition_amount|floatformat:0 }}</td>
+        </tr>
+        {% endif %}
+        {% for ea in extra_allocations %}
+        <tr>
+          <td style="padding: 2.5px 0;">{{ ea.display_label }}</td>
+          <td style="text-align: right; padding: 2.5px 0; font-weight: bold;">₹{{ ea.allocated_amount|floatformat:0 }}</td>
         </tr>
         {% endfor %}
         {% elif payment.previous_due %}
@@ -223,11 +235,23 @@
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-200">
-          {% if allocations %}
+          {% if allocations or extra_allocations %}
           {% for a in allocations %}
           <tr class="hover:bg-slate-50/50">
             <td class="py-1.5 px-3 font-medium text-slate-800">{{ a.installment.label|default:"Fee Installment Payment" }}</td>
             <td class="py-1.5 px-3 text-right font-bold font-mono text-slate-900">₹{{ a.allocated_amount|floatformat:0|intcomma }}</td>
+          </tr>
+          {% endfor %}
+          {% if not allocations and payment.tuition_amount > 0 %}
+          <tr class="hover:bg-slate-50/50">
+            <td class="py-1.5 px-3 font-medium text-slate-800">Session Tuition &amp; Coaching Fee</td>
+            <td class="py-1.5 px-3 text-right font-bold font-mono text-slate-900">₹{{ payment.tuition_amount|floatformat:0|intcomma }}</td>
+          </tr>
+          {% endif %}
+          {% for ea in extra_allocations %}
+          <tr class="hover:bg-slate-50/50">
+            <td class="py-1.5 px-3 font-medium text-slate-800">{{ ea.display_label }}</td>
+            <td class="py-1.5 px-3 text-right font-bold font-mono text-slate-900">₹{{ ea.allocated_amount|floatformat:0|intcomma }}</td>
           </tr>
           {% endfor %}
           {% elif payment.previous_due %}
@@ -418,11 +442,23 @@
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-200">
-          {% if allocations %}
+          {% if allocations or extra_allocations %}
           {% for a in allocations %}
           <tr class="hover:bg-slate-50/50">
             <td class="py-1.5 px-3 font-medium text-slate-800">{{ a.installment.label|default:"Fee Installment Payment" }}</td>
             <td class="py-1.5 px-3 text-right font-bold font-mono text-slate-900">₹{{ a.allocated_amount|floatformat:0|intcomma }}</td>
+          </tr>
+          {% endfor %}
+          {% if not allocations and payment.tuition_amount > 0 %}
+          <tr class="hover:bg-slate-50/50">
+            <td class="py-1.5 px-3 font-medium text-slate-800">Session Tuition &amp; Coaching Fee</td>
+            <td class="py-1.5 px-3 text-right font-bold font-mono text-slate-900">₹{{ payment.tuition_amount|floatformat:0|intcomma }}</td>
+          </tr>
+          {% endif %}
+          {% for ea in extra_allocations %}
+          <tr class="hover:bg-slate-50/50">
+            <td class="py-1.5 px-3 font-medium text-slate-800">{{ ea.display_label }}</td>
+            <td class="py-1.5 px-3 text-right font-bold font-mono text-slate-900">₹{{ ea.allocated_amount|floatformat:0|intcomma }}</td>
           </tr>
           {% endfor %}
           {% elif payment.previous_due %}
